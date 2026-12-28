@@ -212,7 +212,9 @@ def select_audiobook(candidates, query, *, aliases=()):
 async def find_audiobook(client, query):
     """Search the full catalogue plus the library, deduplicating shared items."""
     # Without a background listener, the client reads each reply directly.
-    library = await client.music.get_library_audiobooks(search=query, limit=25, **user_args())
+    library = await client.music.get_library_audiobooks(
+        search=query, limit=25, **user_args()
+    )
     requested = normalized(query)
     exact_library = [
         item
@@ -467,7 +469,9 @@ async def play_next(player_id, query):
 
 
 async def favorite_tracks(client):
-    tracks = await client.music.get_library_tracks(favorite=True, limit=500, **user_args())
+    tracks = await client.music.get_library_tracks(
+        favorite=True, limit=500, **user_args()
+    )
     uris = [track.uri for track in tracks if getattr(track, "available", True)]
     if not uris:
         raise ValueError(
@@ -741,7 +745,9 @@ async def saved_stations(client):
     stations = []
     offset = 0
     while True:
-        page = await client.music.get_library_radios(limit=500, offset=offset, **user_args())
+        page = await client.music.get_library_radios(
+            limit=500, offset=offset, **user_args()
+        )
         stations.extend(item for item in page if getattr(item, "available", True))
         if len(page) < 500:
             break
