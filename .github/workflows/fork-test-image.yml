@@ -5,6 +5,7 @@ on:
     branches: [feature/per-device-ma-user]
     paths:
       - ".github/workflows/fork-test-image.yml"
+      - "app/**"
   workflow_dispatch:
 
 permissions:

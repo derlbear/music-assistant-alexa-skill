@@ -112,8 +112,14 @@ _EPISODE_LABEL = re.compile(
 )
 
 
+_NUMBERED_TITLE = re.compile(r"^\s*(\d+)\s*:\s*")
+
+
 def audiobook_parts(name):
     """Return the normalized series, episode number and title."""
+    prefix = _NUMBERED_TITLE.match(name)
+    if prefix:
+        return "", int(prefix.group(1)), normalized(name[prefix.end() :])
     match = _EPISODE_LABEL.search(name)
     if match is None:
         return "", None, normalized(name)
@@ -166,14 +172,20 @@ def artist_matches(item, requested):
     )
 
 
+class AudiobookNotFound(ValueError):
+    """No available audiobook matched the requested title."""
+
+
 def select_audiobook(candidates, query, *, aliases=()):
-    """Pick one audiobook by exact title or series/episode, never by fuzzy guess."""
+    """Prefer exact title/episode matches, then a unique title substring."""
     requested = normalized(query)
     series, episode, title = audiobook_parts(query)
     qualifier = series + title
     names = [(item, item.name) for item in candidates] + list(aliases)
     parsed = [(item, *audiobook_parts(name)) for item, name in names]
-    tiers = [[item for item, name in names if normalized(name) == requested]]
+    tiers = [
+        [item for item, name in names if requested and normalized(name) == requested]
+    ]
     if qualifier:
         eligible = [
             (item, item_series, item_title)
@@ -194,6 +206,13 @@ def select_audiobook(candidates, query, *, aliases=()):
             tiers.append(
                 [item for item, item_series, _ in eligible if qualifier == item_series]
             )
+        tiers.append(
+            [
+                item
+                for item, item_series, item_title in eligible
+                if qualifier in item_series + item_title
+            ]
+        )
     elif episode is not None:
         tiers.append(
             [item for item, _, item_episode, _ in parsed if episode == item_episode]
@@ -206,38 +225,89 @@ def select_audiobook(candidates, query, *, aliases=()):
             raise ValueError(
                 "I found more than one audiobook for that title. Please be more specific."
             )
-    raise ValueError("I could not find that audiobook.")
+    raise AudiobookNotFound("I could not find that audiobook.")
 
 
 async def find_audiobook(client, query):
-    """Search the full catalogue plus the library, deduplicating shared items."""
-    # Without a background listener, the client reads each reply directly.
-    library = await client.music.get_library_audiobooks(
-        search=query, limit=25, **user_args()
-    )
-    requested = normalized(query)
-    exact_library = [
-        item
-        for item in library
-        if getattr(item, "available", True) and normalized(item.name) == requested
-    ]
-    # Reserve time inside Alexa's response deadline when a fallback is available.
+    """Search the catalogue and mapped user's library, with a paged fallback."""
+    args = user_args()
+    user = args.get("user", "authenticated user")
+    logger.info("Audiobook search query=%r user=%s", query, user)
     try:
-        async with asyncio.timeout(2 if exact_library else None):
-            catalogue = await client.music.search(
+        # Without a background listener, the client reads each reply directly.
+        library = await client.music.get_library_audiobooks(
+            search=query, limit=25, **args
+        )
+        logger.info(
+            "Audiobook library query=%r user=%s hits=%d", query, user, len(library)
+        )
+        requested = normalized(query)
+        exact_library = [
+            item
+            for item in library
+            if getattr(item, "available", True) and normalized(item.name) == requested
+        ]
+        # Reserve time inside Alexa's response deadline when a fallback is available.
+        try:
+            async with asyncio.timeout(2 if exact_library else None):
+                catalogue = await client.music.search(
+                    query,
+                    media_types=[MediaType.AUDIOBOOK],
+                    limit=25,
+                    library_only=False,
+                    **args,
+                )
+        except TimeoutError:
+            candidates, _ = group_audiobooks(exact_library)
+            if len(candidates) != 1:
+                raise
+            logger.info(
+                "Audiobook catalogue timed out query=%r user=%s; selected=%r",
                 query,
-                media_types=[MediaType.AUDIOBOOK],
-                limit=25,
-                library_only=False,
-                **user_args(),
+                user,
+                candidates[0].name,
             )
-    except TimeoutError:
-        candidates, _ = group_audiobooks(exact_library)
-        if len(candidates) == 1:
             return candidates[0]
+        logger.info(
+            "Audiobook catalogue query=%r user=%s hits=%d",
+            query,
+            user,
+            len(catalogue.audiobooks),
+        )
+        items = [*library, *catalogue.audiobooks]
+        candidates, aliases = group_audiobooks(items)
+        logger.info("Audiobook search deduplicated candidates=%d", len(candidates))
+        try:
+            chosen = select_audiobook(candidates, query, aliases=aliases)
+        except AudiobookNotFound:
+            # Some providers/server filters do not return numbered or partial
+            # titles. Scan at most 500 library items, within the caller's deadline.
+            scanned = 0
+            for offset in range(0, 500, 100):
+                page = await client.music.get_library_audiobooks(
+                    limit=100, offset=offset, order_by="sort_name", **args
+                )
+                scanned += len(page)
+                items.extend(page)
+                if len(page) < 100:
+                    break
+            logger.info(
+                "Audiobook fallback query=%r user=%s scanned=%d", query, user, scanned
+            )
+            candidates, aliases = group_audiobooks(items)
+            chosen = select_audiobook(candidates, query, aliases=aliases)
+        logger.info(
+            "Audiobook selected query=%r user=%s title=%r", query, user, chosen.name
+        )
+        return chosen
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.warning(
+            "Audiobook search failed query=%r user=%s error=%s",
+            query,
+            user,
+            type(exc).__name__,
+        )
         raise
-    candidates, aliases = group_audiobooks([*library, *catalogue.audiobooks])
-    return select_audiobook(candidates, query, aliases=aliases)
 
 
 def group_audiobooks(items):

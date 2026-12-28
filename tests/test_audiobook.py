@@ -51,6 +51,24 @@ def client_with_books(library=(), catalogue=()):
     ("query", "names", "expected"),
     [
         ("Papis Pony", ["Folge 11: Papis Pony"], "Folge 11: Papis Pony"),
+        ("Papis Pony", ["Papis Pony - Der Film"], "Papis Pony - Der Film"),
+        ("Folge 11 Pony", ["Folge 11: Der Pony Express"], "Folge 11: Der Pony Express"),
+        ("Markt", ["Folge 84: Der Weihnachtsmarkt"], "Folge 84: Der Weihnachtsmarkt"),
+        (
+            "WELT der piraten",
+            ["09: Welt der Piraten / Schiffe"],
+            "09: Welt der Piraten / Schiffe",
+        ),
+        (
+            "09: Welt der Piraten",
+            ["01: Welt der Piraten", "09: Welt der Piraten / Schiffe"],
+            "09: Welt der Piraten / Schiffe",
+        ),
+        (
+            "Welt der Piraten",
+            ["09: Welt der Piraten / Schiffe", "10: Welt der Piraten"],
+            "10: Welt der Piraten",
+        ),
         (
             "La vuelta",
             ["Saga - Capítulo 11: La vuelta"],
@@ -99,20 +117,23 @@ def test_episode_aware_exact_and_series_matching(query, names, expected):
 @pytest.mark.parametrize(
     ("query", "names", "message"),
     [
-        ("Papis Pony", ["Papis Pony - Der Film"], "could not find"),
-        ("Folge 11 Pony", ["Folge 11: Der Pony Express"], "could not find"),
         (
             "Folge 11",
             ["Folge 11: Papis Pony", "Folge 11: Der Pony Express"],
             "more than one",
         ),
-        ("Markt", ["Folge 84: Der Weihnachtsmarkt"], "could not find"),
         (
             "Papis Pony",
             ["Folge 11: Papis Pony", "Folge 12: Papis Pony"],
             "more than one",
         ),
         ("Not in catalogue", ["Folge 11: Papis Pony"], "could not find"),
+        (
+            "Welt der Piraten",
+            ["09: Welt der Piraten / Schiffe", "10: Welt der Piraten / Inseln"],
+            "more than one",
+        ),
+        ("03: Welt der Piraten", ["09: Welt der Piraten / Schiffe"], "could not find"),
         (
             "La vuelta",
             ["Capítulo 11: La vuelta", "Capítulo 12: La vuelta"],
@@ -208,6 +229,41 @@ async def test_find_audiobook_serializes_searches_and_merges_provider_identity(
     client.music.search.side_effect = search_catalogue
 
     assert await v.find_audiobook(client, "Papis Pony") is library
+
+
+@run_async
+async def test_numbered_audiobook_uses_mapped_user_and_paged_library(caplog):
+    chosen = book("09: Welt der Piraten / Schiffe")
+    client = client_with_books()
+    first_page = [book(f"Unrelated {number}") for number in range(100)]
+    client.music.get_library_audiobooks.side_effect = [[], first_page, [chosen]]
+    with caplog.at_level("INFO"), v.user_route("echo", "child-user"):
+        assert await v.find_audiobook(client, "welt der piraten") is chosen
+    client.music.search.assert_awaited_once_with(
+        "welt der piraten",
+        media_types=[MediaType.AUDIOBOOK],
+        limit=25,
+        library_only=False,
+        user="child-user",
+    )
+    assert client.music.get_library_audiobooks.await_count == 3
+    assert client.music.get_library_audiobooks.await_args_list[0].kwargs == {
+        "search": "welt der piraten",
+        "limit": 25,
+        "user": "child-user",
+    }
+    for offset, actual in zip(
+        (0, 100), client.music.get_library_audiobooks.await_args_list[1:], strict=True
+    ):
+        assert actual.kwargs == {
+            "limit": 100,
+            "offset": offset,
+            "order_by": "sort_name",
+            "user": "child-user",
+        }
+    assert "scanned=101" in caplog.text
+    assert "user=child-user" in caplog.text
+    assert "welt der piraten" in caplog.text
 
 
 @run_async
