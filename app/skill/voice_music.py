@@ -116,6 +116,119 @@ _NUMBERED_TITLE = re.compile(r"^\s*(\d+)\s*:\s*")
 _TRAILING_EPISODE = re.compile(r"^(.+?)\s+(\d+)\s*$")
 _SERIES_CONJUNCTION = re.compile(r"\b(?:und|and)\b|&", re.I)
 
+_GERMAN_EPISODE_LABEL = re.compile(r"\b(?:folge|teil)\b", re.I)
+_GERMAN_WORD = re.compile(r"[a-zäöüß]+", re.I)
+_GERMAN_UNITS = {
+    "null": 0,
+    "ein": 1,
+    "eins": 1,
+    "eine": 1,
+    "zwei": 2,
+    "drei": 3,
+    "vier": 4,
+    "funf": 5,
+    "sechs": 6,
+    "sieben": 7,
+    "acht": 8,
+    "neun": 9,
+}
+_GERMAN_TEENS = {
+    "zehn": 10,
+    "elf": 11,
+    "zwolf": 12,
+    "dreizehn": 13,
+    "vierzehn": 14,
+    "funfzehn": 15,
+    "sechzehn": 16,
+    "siebzehn": 17,
+    "achtzehn": 18,
+    "neunzehn": 19,
+}
+_GERMAN_TENS = {
+    "zwanzig": 20,
+    "dreissig": 30,
+    "vierzig": 40,
+    "funfzig": 50,
+    "sechzig": 60,
+    "siebzig": 70,
+    "achtzig": 80,
+    "neunzig": 90,
+}
+
+
+def german_cardinal(value):
+    """Parse German cardinal number words, including Alexa's spaced compounds."""
+    key = normalized(value).replace("ue", "u").replace("oe", "o")
+    if not key:
+        return None
+
+    def under_hundred(word):
+        for numbers in (_GERMAN_UNITS, _GERMAN_TEENS, _GERMAN_TENS):
+            if word in numbers:
+                return numbers[word]
+        unit, sep, tens = word.partition("und")
+        if sep and unit in _GERMAN_UNITS and tens in _GERMAN_TENS:
+            if _GERMAN_UNITS[unit] > 0:
+                return _GERMAN_UNITS[unit] + _GERMAN_TENS[tens]
+        return None
+
+    def under_thousand(word):
+        hundreds, sep, suffix = word.partition("hundert")
+        if not sep:
+            return under_hundred(word)
+        count = _GERMAN_UNITS.get(hundreds or "ein")
+        rest = under_hundred(suffix.removeprefix("und")) if suffix else 0
+        if not count or rest is None:
+            return None
+        return count * 100 + rest
+
+    thousands, sep, suffix = key.partition("tausend")
+    if not sep:
+        return under_thousand(key)
+    count = under_thousand(thousands or "ein")
+    rest = under_thousand(suffix.removeprefix("und")) if suffix else 0
+    if not count or rest is None:
+        return None
+    return count * 1000 + rest
+
+
+def normalize_spoken_episode(query):
+    """Turn number words into digits only in episode-shaped voice requests."""
+    label = _GERMAN_EPISODE_LABEL.search(query)
+    if label:
+        # Keep any subtitle after the longest valid number-word prefix intact.
+        tail = query[label.end() :]
+        run = re.match(r"\s*[a-zäöüß]+(?:[\s-]+[a-zäöüß]+){0,9}", tail, re.I)
+        if run:
+            words = list(_GERMAN_WORD.finditer(run.group()))
+            for word in reversed(words):
+                value = german_cardinal(tail[: word.end()])
+                if value is not None:
+                    prefix = query[: label.end()]
+                    # Alexa sometimes inserts a second article before a series.
+                    prefix = re.sub(
+                        r"^(?:der|die|das)\s+(?=(?:der|die|das)\b)",
+                        "",
+                        prefix,
+                        flags=re.I,
+                    )
+                    return f"{prefix} {value}{tail[word.end() :]}"
+        return query
+
+    # Without a label, only convert a suffix preceded by a series name.
+    # This leaves standalone number-word titles and titles like "Die drei" intact.
+    run = re.search(r"[a-zäöüß]+(?:[\s-]+[a-zäöüß]+){0,9}\s*$", query, re.I)
+    if run:
+        for word in _GERMAN_WORD.finditer(run.group()):
+            start = run.start() + word.start()
+            prefix = query[:start].rstrip()
+            if not prefix or prefix.casefold() in {"der", "die", "das", "ein", "eine"}:
+                continue
+            value = german_cardinal(query[start:])
+            if value is not None:
+                return f"{prefix} {value}"
+    return query
+
 
 def series_key(value):
     return normalized(_SERIES_CONJUNCTION.sub(" ", value))
@@ -138,6 +251,7 @@ def audiobook_parts(name):
 
 def audiobook_request_parts(query):
     """Also accept a spoken series followed directly by an episode number."""
+    query = normalize_spoken_episode(query)
     series, episode, title = audiobook_parts(query)
     if episode is None and (match := _TRAILING_EPISODE.match(query)):
         return series_key(match.group(1)), int(match.group(2)), ""
@@ -289,13 +403,21 @@ async def find_audiobook(client, query):
     args = user_args()
     user = args.get("user", "authenticated user")
     logger.info("Audiobook search query=%r user=%s", query, user)
+    search_query = normalize_spoken_episode(query)
+    if search_query != query:
+        logger.info(
+            "Audiobook normalized query=%r to=%r user=%s", query, search_query, user
+        )
     try:
         # Without a background listener, the client reads each reply directly.
         library = await client.music.get_library_audiobooks(
-            search=query, limit=25, **args
+            search=search_query, limit=25, **args
         )
         logger.info(
-            "Audiobook library query=%r user=%s hits=%d", query, user, len(library)
+            "Audiobook library query=%r user=%s hits=%d",
+            search_query,
+            user,
+            len(library),
         )
         requested = normalized(query)
         exact_library = [
@@ -307,7 +429,7 @@ async def find_audiobook(client, query):
         try:
             async with asyncio.timeout(2 if exact_library else None):
                 catalogue = await client.music.search(
-                    query,
+                    search_query,
                     media_types=[MediaType.AUDIOBOOK],
                     limit=25,
                     library_only=False,
@@ -326,7 +448,7 @@ async def find_audiobook(client, query):
             return candidates[0]
         logger.info(
             "Audiobook catalogue query=%r user=%s hits=%d",
-            query,
+            search_query,
             user,
             len(catalogue.audiobooks),
         )
@@ -336,10 +458,14 @@ async def find_audiobook(client, query):
         try:
             chosen = select_audiobook(candidates, query, aliases=aliases)
         except AudiobookNotFound:
-            compact = compact_episode_query(query)
-            if compact:
+            alternates = [compact_episode_query(search_query)]
+            # A title may itself end in a number word. If a label-less
+            # interpretation fails, retry the original spoken title unchanged.
+            if search_query != query and not _GERMAN_EPISODE_LABEL.search(query):
+                alternates.append(query)
+            for alternate_query in dict.fromkeys(filter(None, alternates)):
                 alternate = await client.music.search(
-                    compact,
+                    alternate_query,
                     media_types=[MediaType.AUDIOBOOK],
                     limit=25,
                     library_only=False,
@@ -347,7 +473,7 @@ async def find_audiobook(client, query):
                 )
                 logger.info(
                     "Audiobook alternate query=%r user=%s hits=%d",
-                    compact,
+                    alternate_query,
                     user,
                     len(alternate.audiobooks),
                 )

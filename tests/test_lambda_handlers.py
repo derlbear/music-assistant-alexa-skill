@@ -490,7 +490,7 @@ def test_request_logger_skips_apl_user_events():
 
 
 @pytest.mark.parametrize(
-    "locale", ["en-US", "fr-CA", "fr-FR", "de-DE", "es-MX", "pt-BR", "it-IT"]
+    "locale", ["en-US", "fr-CA", "fr-FR", "de-DE", "es-MX", "es-US", "pt-BR", "it-IT"]
 )
 def test_localization_interceptor_loads_locale(locale):
     handler = SimpleNamespace(
@@ -502,7 +502,7 @@ def test_localization_interceptor_loads_locale(locale):
 
 
 @pytest.mark.parametrize(
-    "locale", ["fr-FR", "fr-CA", "de-DE", "es-ES", "it-IT", "pt-BR", "nl-NL"]
+    "locale", ["fr-FR", "fr-CA", "de-DE", "es-ES", "es-US", "it-IT", "pt-BR", "nl-NL"]
 )
 def test_localization_interceptor_keeps_empty_messages_empty(locale, monkeypatch):
     # gettext("") returns the catalog header ("Project-Id-Version: ...
@@ -518,6 +518,7 @@ def test_localization_interceptor_keeps_empty_messages_empty(locale, monkeypatch
     # The committed catalog must really be loaded, or the test proves nothing:
     # NullTranslations (fallback) also returns "" for "".
     assert _(data.UNHANDLED_MSG) != data.UNHANDLED_MSG
+    assert _(data.CANNOT_SKIP_MSG) != data.CANNOT_SKIP_MSG
     assert _(data.STOP_MSG) == ""
     assert _(data.WELCOME_MSG) == ""
 
