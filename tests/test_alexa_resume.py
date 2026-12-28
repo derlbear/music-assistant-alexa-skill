@@ -6,7 +6,7 @@ import shared_store
 from music_assistant_client.exceptions import CannotConnect
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InvalidToken, MusicAssistantError
-from skill import device_mapping, ma_control
+from skill import device_mapping, ma_control, playback_requests
 from skill import voice_music as v
 from test_playback import event, invoke, push
 
@@ -101,8 +101,8 @@ def test_audiobook_resume_returns_new_stream_directly(mapped, client):
     current = SimpleNamespace(
         media_item=SimpleNamespace(media_type=MediaType.AUDIOBOOK)
     )
-    old_url = "https://streams.example.com/flow/old/q/i/Echo%20Dot%201.mp3"
-    new_url = "https://streams.example.com/flow/new/q/i/Echo%20Dot%201.mp3"
+    old_url = "https://streams.example.com/music/flow/old/q/i/Echo%20Dot%201.mp3"
+    new_url = "https://streams.example.com/music/flow/new/q/i/Echo%20Dot%201.mp3"
     shared_store.set_ma({"streamUrl": old_url, "playerId": "Echo Dot 1"})
 
     def push_during_resume(*args):
@@ -134,3 +134,14 @@ def test_late_push_after_resume_timeout_is_not_claimed():
     handoff = shared_store.begin_resume_handoff("late-echo")
     assert shared_store.wait_resume_stream("late-echo", handoff, timeout=0) is None
     assert not shared_store.claim_resume_stream("late-echo", "https://example.com/new")
+
+
+def test_superseded_resume_does_not_claim_a_new_playback():
+    ticket = playback_requests.begin("superseded-echo")
+    handoff = shared_store.begin_resume_handoff("superseded-echo", ticket)
+    playback_requests.begin("superseded-echo")
+    assert not shared_store.claim_resume_stream(
+        "superseded-echo", "https://example.com/new"
+    )
+    result = shared_store.wait_resume_stream("superseded-echo", handoff, timeout=0)
+    assert result is None

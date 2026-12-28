@@ -15,7 +15,7 @@ _player_snapshots = {}
 _resume_handoffs = {}
 
 
-def begin_resume_handoff(player):
+def begin_resume_handoff(player, ticket=None):
     """Reserve a fresh push for the pending native Alexa resume response."""
     with _lock:
         previous = _resume_handoffs.pop(player, None)
@@ -25,6 +25,7 @@ def begin_resume_handoff(player):
         handoff = {
             "event": threading.Event(),
             "old_url": snapshot.get("streamUrl"),
+            "ticket": ticket,
             "url": None,
         }
         _resume_handoffs[player] = handoff
@@ -37,6 +38,11 @@ def claim_resume_stream(player, url):
         handoff = _resume_handoffs.get(player)
         if not handoff or not url or url == handoff["old_url"] or handoff["url"]:
             return False
+        if handoff["ticket"] is not None:
+            from skill import playback_requests
+
+            if not playback_requests.current(handoff["ticket"]):
+                return False
         handoff["url"] = url
         handoff["event"].set()
         return True

@@ -1492,7 +1492,7 @@ def resume_native_audiobook(response, player, queue_id):
     from . import util
 
     ticket = playback_requests.begin(player)
-    handoff = shared_store.begin_resume_handoff(player)
+    handoff = shared_store.begin_resume_handoff(player, ticket)
     run_after_response(player, "voice-playback", ticket, lambda: resume_queue(queue_id))
     url = shared_store.wait_resume_stream(player, handoff, timeout=2.0)
     if url and playback_requests.current(ticket):
