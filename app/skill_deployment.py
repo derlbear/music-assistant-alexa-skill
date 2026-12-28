@@ -502,6 +502,11 @@ def _package_invocation(files, locale):
     return None
 
 
+def _locale_names(value):
+    """Coerce Amazon's nameByLocale map to a dict, including null."""
+    return value if isinstance(value, dict) else {}
+
+
 def _display_name(entries, preferred=None, key=None):
     """Choose one display name deterministically from a locale-keyed map.
 
@@ -1042,7 +1047,7 @@ class DeploymentManager:
                 if skill.get("stage") == "development" and "custom" in skill.get(
                     "apis", []
                 ):
-                    names = skill.get("nameByLocale", {})
+                    names = _locale_names(skill.get("nameByLocale"))
                     # Show one stable display name: a skill accumulates locales
                     # over time, so concatenating every locale name would make
                     # the dropdown label grow on each redeploy.

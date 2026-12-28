@@ -378,6 +378,33 @@ def test_skills_display_name_is_order_independent(deployment, names, expected, r
     assert manager.skills("vendor")[0]["name"] == expected
 
 
+@pytest.mark.parametrize("names", [None, ["not", "a", "dict"]])
+def test_skills_coerces_missing_or_invalid_name_map(deployment, names):
+    manager, amazon = deployment
+    original = amazon.request
+
+    def request(method, url, **kwargs):
+        if method == "GET" and url == API + "/v1/skills":
+            return Response(
+                {
+                    "skills": [
+                        {
+                            "skillId": SKILL,
+                            "nameByLocale": names,
+                            "stage": "development",
+                            "apis": ["custom"],
+                        }
+                    ]
+                }
+            )
+        return original(method, url, **kwargs)
+
+    amazon.request = request
+    assert manager.skills("vendor") == [
+        {"id": SKILL, "name": "Unnamed skill", "names": {}}
+    ]
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_redeploy_new_locale_inherits_name_deterministically(
     deployment, monkeypatch, reverse
