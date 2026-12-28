@@ -1186,7 +1186,8 @@ def test_real_deployment_round_trips_every_bundled_locale_then_reverts(
         model = json.loads(
             amazon.files[f"skill-package/interactionModels/custom/{locale}.json"]
         )["interactionModel"]["languageModel"]
-        assert model["invocationName"] == "music assistant", (
+        expected = "hörspiel kiste" if locale == "de-DE" else "music assistant"
+        assert model["invocationName"] == expected, (
             f"{locale} must deploy the bundled invocation name"
         )
         assert "types" in model, f"{locale} must include the slot type list"
