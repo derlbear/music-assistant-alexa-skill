@@ -10,6 +10,7 @@ from music_assistant_client.exceptions import (
     ConnectionFailed,
     InvalidServerVersion,
 )
+from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MusicAssistantError
 from skill import ma_control, playback_requests
 
@@ -125,6 +126,117 @@ def test_send_command_previous_and_start_over_use_queue_index(monkeypatch):
         ma_control._send_command("http://ma:8095", "tok", "player", "start_over")
     )
     client.player_queues.play_index.assert_awaited_once_with("q", 3)
+
+
+def _chapter_queue(elapsed, kind=MediaType.AUDIOBOOK, starts=(0, 30, 65)):
+    return SimpleNamespace(
+        queue_id="child-queue",
+        current_index=0,
+        corrected_elapsed_time=elapsed,
+        current_item=SimpleNamespace(
+            duration=180,
+            media_item=SimpleNamespace(
+                media_type=kind,
+                metadata=SimpleNamespace(
+                    chapters=[SimpleNamespace(start=start) for start in starts]
+                ),
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "elapsed", "expected"),
+    [
+        ("next", 16, 30),
+        ("next", 31, 65),
+        ("previous", 46, 0),
+        ("previous", 70, 30),
+        ("previous", 10, 0),
+    ],
+)
+def test_audiobook_transport_seeks_chapters(monkeypatch, command, elapsed, expected):
+    client = SimpleNamespace(
+        players=SimpleNamespace(next_track=AsyncMock()),
+        player_queues=SimpleNamespace(
+            get_active_queue=AsyncMock(return_value=_chapter_queue(elapsed)),
+            seek=AsyncMock(),
+            play_index=AsyncMock(),
+        ),
+    )
+    monkeypatch.setattr(
+        ma_control, "MusicAssistantClient", _fake_client_context(client)
+    )
+    asyncio.run(
+        ma_control._send_command("http://ma:8095", "tok", "child-echo", command)
+    )
+    client.player_queues.get_active_queue.assert_awaited_once_with("child-echo")
+    client.player_queues.seek.assert_awaited_once_with("child-queue", expected)
+    client.player_queues.play_index.assert_not_awaited()
+    client.players.next_track.assert_not_awaited()
+
+
+def test_chapter_seek_uses_absolute_positions_from_audiobook():
+    client = SimpleNamespace(
+        player_queues=SimpleNamespace(seek=AsyncMock()),
+    )
+    queue = _chapter_queue(195, starts=(0, 78, 179, 269, 358))
+    queue.current_item.duration = 2550
+    assert asyncio.run(ma_control._seek_relative_chapter(client, queue, 1))
+    client.player_queues.seek.assert_awaited_once_with("child-queue", 269)
+
+
+def test_audiobook_last_chapter_does_not_skip_to_another_book(monkeypatch):
+    client = SimpleNamespace(
+        players=SimpleNamespace(next_track=AsyncMock()),
+        player_queues=SimpleNamespace(
+            get_active_queue=AsyncMock(return_value=_chapter_queue(100)),
+            seek=AsyncMock(),
+        ),
+    )
+    monkeypatch.setattr(
+        ma_control, "MusicAssistantClient", _fake_client_context(client)
+    )
+    asyncio.run(ma_control._send_command("http://ma:8095", "tok", "child-echo", "next"))
+    client.player_queues.seek.assert_not_awaited()
+    client.players.next_track.assert_not_awaited()
+
+
+def test_missing_audiobook_chapter_metadata_does_not_skip_book(monkeypatch):
+    client = SimpleNamespace(
+        players=SimpleNamespace(next_track=AsyncMock()),
+        player_queues=SimpleNamespace(
+            get_active_queue=AsyncMock(return_value=_chapter_queue(12, starts=())),
+            seek=AsyncMock(),
+        ),
+    )
+    monkeypatch.setattr(
+        ma_control, "MusicAssistantClient", _fake_client_context(client)
+    )
+    with pytest.raises(ValueError, match="chapter information"):
+        asyncio.run(
+            ma_control._send_command("http://ma:8095", "tok", "child-echo", "next")
+        )
+    client.player_queues.seek.assert_not_awaited()
+    client.players.next_track.assert_not_awaited()
+
+
+def test_tracks_still_use_normal_next_command(monkeypatch):
+    client = SimpleNamespace(
+        players=SimpleNamespace(next_track=AsyncMock()),
+        player_queues=SimpleNamespace(
+            get_active_queue=AsyncMock(
+                return_value=_chapter_queue(16, kind=MediaType.TRACK)
+            ),
+            seek=AsyncMock(),
+        ),
+    )
+    monkeypatch.setattr(
+        ma_control, "MusicAssistantClient", _fake_client_context(client)
+    )
+    asyncio.run(ma_control._send_command("http://ma:8095", "tok", "child-echo", "next"))
+    client.players.next_track.assert_awaited_once_with("child-echo")
+    client.player_queues.seek.assert_not_awaited()
 
 
 def test_send_command_resume_uses_players_play(monkeypatch):

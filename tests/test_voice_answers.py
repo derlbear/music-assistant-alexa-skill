@@ -11,7 +11,7 @@ from test_radio import handler_input, run_async
 def handle(intent, query="", **patches):
     hi = handler_input(intent, query)
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v.threading, "Thread") as thread,
     ):
         with patch.multiple(v, **patches):

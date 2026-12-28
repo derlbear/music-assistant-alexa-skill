@@ -72,7 +72,8 @@ def push_url():
     answer = {"status": "ok", "version": version}
     if player_id is not None:
         answer["pageLive"] = bool(payload.get("canSkipSpeech")) and (
-            shared_store.queue_live_action(player_id, "stream", stream_url)
+            shared_store.claim_resume_stream(player_id, stream_url)
+            or shared_store.queue_live_action(player_id, "stream", stream_url)
         )
     return jsonify(answer)
 

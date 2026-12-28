@@ -51,6 +51,24 @@ def client_with_books(library=(), catalogue=()):
     ("query", "names", "expected"),
     [
         ("Papis Pony", ["Folge 11: Papis Pony"], "Folge 11: Papis Pony"),
+        ("Papis Pony", ["Papis Pony - Der Film"], "Papis Pony - Der Film"),
+        ("Folge 11 Pony", ["Folge 11: Der Pony Express"], "Folge 11: Der Pony Express"),
+        ("Markt", ["Folge 84: Der Weihnachtsmarkt"], "Folge 84: Der Weihnachtsmarkt"),
+        (
+            "WELT der piraten",
+            ["09: Welt der Piraten / Schiffe"],
+            "09: Welt der Piraten / Schiffe",
+        ),
+        (
+            "09: Welt der Piraten",
+            ["01: Welt der Piraten", "09: Welt der Piraten / Schiffe"],
+            "09: Welt der Piraten / Schiffe",
+        ),
+        (
+            "Welt der Piraten",
+            ["09: Welt der Piraten / Schiffe", "10: Welt der Piraten"],
+            "10: Welt der Piraten",
+        ),
         (
             "La vuelta",
             ["Saga - Capítulo 11: La vuelta"],
@@ -97,22 +115,214 @@ def test_episode_aware_exact_and_series_matching(query, names, expected):
 
 
 @pytest.mark.parametrize(
+    ("spoken", "expected"),
+    [
+        ("bibi und tina folge ein hundert dreizehn", "bibi und tina folge 113"),
+        ("bibi und tina ein hundert dreizehn", "bibi und tina 113"),
+        ("bibi und tina folge einhundertdreizehn", "bibi und tina folge 113"),
+        ("bibi und tina folge hundert dreizehn", "bibi und tina folge 113"),
+        ("TKKG Folge zwei hundert vier und dreißig", "TKKG Folge 234"),
+        ("TKKG Folge neunundneunzig", "TKKG Folge 99"),
+        ("TKKG Folge tausend eins", "TKKG Folge 1001"),
+        ("Die Reihe Teil siebzehn", "Die Reihe Teil 17"),
+        ("bibi und tina folge fünf und achtzig", "bibi und tina folge 85"),
+        ("bibi und tina folge fünfundachtzig", "bibi und tina folge 85"),
+        (
+            "die schule der magischen tiere folge eins",
+            "die schule der magischen tiere folge 1",
+        ),
+        (
+            "der die schule der magischen tiere folge eins",
+            "die schule der magischen tiere folge 1",
+        ),
+        ("Bibi und Tina Folge zweiundzwanzig: Titel", "Bibi und Tina Folge 22: Titel"),
+        ("Bibi und Tina Folge hundert und drei", "Bibi und Tina Folge 103"),
+        ("Bibi und Tina Folge 113", "Bibi und Tina Folge 113"),
+        ("Der rätselhafte Fund", "Der rätselhafte Fund"),
+        ("Die drei", "Die drei"),
+        ("Die drei ???", "Die drei ???"),
+        ("Sieben", "Sieben"),
+    ],
+)
+def test_normalize_spoken_german_episode(spoken, expected):
+    assert v.normalize_spoken_episode(spoken) == expected
+
+
+@pytest.mark.parametrize(
+    ("spoken", "search", "episode", "author"),
+    [
+        (
+            "bibi und tina folge ein hundert dreizehn",
+            "bibi und tina folge 113",
+            113,
+            "Bibi und Tina",
+        ),
+        (
+            "bibi und tina ein hundert dreizehn",
+            "bibi und tina 113",
+            113,
+            "Bibi und Tina",
+        ),
+        (
+            "bibi und tina folge fünf und achtzig",
+            "bibi und tina folge 85",
+            85,
+            "Bibi und Tina",
+        ),
+        (
+            "die schule der magischen tiere folge eins",
+            "die schule der magischen tiere folge 1",
+            1,
+            "Die Schule der magischen Tiere",
+        ),
+    ],
+)
+@run_async
+async def test_logged_voice_queries_select_exact_episode(
+    spoken, search, episode, author
+):
+    chosen = book(f"Folge {episode}: Testtitel", authors=(author,))
+    wrong = book(f"Folge {episode + 1}: Anderer Titel", authors=(author,))
+    client = client_with_books(catalogue=[wrong, chosen])
+    with v.user_route("echo", "child-user"):
+        assert await v.find_audiobook(client, spoken) is chosen
+    client.music.search.assert_awaited_once_with(
+        search,
+        media_types=[MediaType.AUDIOBOOK],
+        limit=25,
+        library_only=False,
+        user="child-user",
+    )
+    client.music.get_library_audiobooks.assert_awaited_once_with(
+        search=search, limit=25, user="child-user"
+    )
+    with pytest.raises(v.AudiobookNotFound):
+        v.select_audiobook([wrong], spoken)
+
+
+@run_async
+async def test_spoken_episode_retries_compact_provider_search_with_mapped_user():
+    chosen = book("Folge 113: Der rätselhafte Fund")
+    chosen.authors = ["Bibi und Tina", "Dirk Petrick"]
+    wrong = book("Folge 126: Andere Geschichte", authors=("Bibi und Tina",))
+    client = client_with_books()
+    client.music.search.side_effect = [
+        NS(audiobooks=[wrong]),
+        NS(audiobooks=[wrong, chosen]),
+    ]
+    with v.user_route("echo", "child-user"):
+        assert (
+            await v.find_audiobook(client, "bibi und tina folge ein hundert dreizehn")
+            is chosen
+        )
+    calls = client.music.search.await_args_list
+    assert [call.args[0] for call in calls] == [
+        "bibi und tina folge 113",
+        "bibi tina 113",
+    ]
+    assert all(call.kwargs["user"] == "child-user" for call in calls)
+    assert all(call.kwargs["library_only"] is False for call in calls)
+
+
+def test_numbered_school_of_magic_animals_title_matches_logged_query():
+    chosen = book(
+        "01: Die Schule der magischen Tiere - Teil 01",
+        authors=("Margit Auer", "Die Schule der magischen Tiere"),
+    )
+    wrong = book(
+        "02: Die Schule der magischen Tiere - Teil 01",
+        authors=("Margit Auer", "Die Schule der magischen Tiere"),
+    )
+    assert (
+        v.select_audiobook(
+            [wrong, chosen], "der die schule der magischen tiere folge eins"
+        )
+        is chosen
+    )
+
+
+@run_async
+async def test_number_word_title_retries_original_query_if_needed():
+    chosen = book("Die wilden Hühner zwei")
+    client = client_with_books()
+    client.music.search.side_effect = [NS(audiobooks=[]), NS(audiobooks=[chosen])]
+    assert await v.find_audiobook(client, "Die wilden Hühner zwei") is chosen
+    assert [call.args[0] for call in client.music.search.await_args_list] == [
+        "Die wilden Hühner 2",
+        "Die wilden Hühner zwei",
+    ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Bibi und Tina Folge 113",
+        "Bibi & Tina Folge 113",
+        "Bibi Tina Folge 113",
+        "Bibi Tina 113",
+        "Bibi und Tina Folge 113 Der rätselhafte Fund",
+    ],
+)
+def test_series_and_episode_match_separate_author_metadata(query):
+    chosen = book(
+        "Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina", "Dirk Petrick")
+    )
+    others = [
+        book("Folge 112: Andere Geschichte", authors=("Bibi und Tina",)),
+        book("Folge 113: Andere Geschichte", authors=("Andere Reihe",)),
+    ]
+    assert v.select_audiobook([*others, chosen], query) is chosen
+
+
+def test_series_episode_matching_rejects_unrelated_or_ambiguous_author():
+    unrelated = book("Folge 113: Andere Geschichte", authors=("Andere Reihe",))
+    with pytest.raises(v.AudiobookNotFound):
+        v.select_audiobook([unrelated], "Bibi Tina 113")
+    candidates = [
+        book("Folge 113: Erste Ausgabe", authors=("Bibi und Tina",)),
+        book("Folge 113: Zweite Ausgabe", authors=("Bibi & Tina",)),
+    ]
+    with pytest.raises(ValueError, match="more than one"):
+        v.select_audiobook(candidates, "Bibi Tina 113")
+
+
+@run_async
+async def test_series_episode_retries_catalogue_with_compact_query():
+    chosen = book("Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina",))
+    client = client_with_books()
+    client.music.search.side_effect = [NS(audiobooks=[]), NS(audiobooks=[chosen])]
+    with v.user_route("echo", "child-user"):
+        assert await v.find_audiobook(client, "Bibi und Tina Folge 113") is chosen
+    calls = client.music.search.await_args_list
+    assert [call.args[0] for call in calls] == [
+        "Bibi und Tina Folge 113",
+        "Bibi Tina 113",
+    ]
+    assert all(call.kwargs["user"] == "child-user" for call in calls)
+    assert all(call.kwargs["library_only"] is False for call in calls)
+    assert client.music.get_library_audiobooks.await_count == 1
+
+
+@pytest.mark.parametrize(
     ("query", "names", "message"),
     [
-        ("Papis Pony", ["Papis Pony - Der Film"], "could not find"),
-        ("Folge 11 Pony", ["Folge 11: Der Pony Express"], "could not find"),
         (
             "Folge 11",
             ["Folge 11: Papis Pony", "Folge 11: Der Pony Express"],
             "more than one",
         ),
-        ("Markt", ["Folge 84: Der Weihnachtsmarkt"], "could not find"),
         (
             "Papis Pony",
             ["Folge 11: Papis Pony", "Folge 12: Papis Pony"],
             "more than one",
         ),
         ("Not in catalogue", ["Folge 11: Papis Pony"], "could not find"),
+        (
+            "Welt der Piraten",
+            ["09: Welt der Piraten / Schiffe", "10: Welt der Piraten / Inseln"],
+            "more than one",
+        ),
+        ("03: Welt der Piraten", ["09: Welt der Piraten / Schiffe"], "could not find"),
         (
             "La vuelta",
             ["Capítulo 11: La vuelta", "Capítulo 12: La vuelta"],
@@ -165,6 +375,7 @@ async def test_full_catalogue_search_deduplicates_and_excludes_unavailable(monke
         option=QueueOption.REPLACE,
         radio_mode=False,
         shuffle=False,
+        start_position=0,
     )
 
 
@@ -208,6 +419,41 @@ async def test_find_audiobook_serializes_searches_and_merges_provider_identity(
     client.music.search.side_effect = search_catalogue
 
     assert await v.find_audiobook(client, "Papis Pony") is library
+
+
+@run_async
+async def test_numbered_audiobook_uses_mapped_user_and_paged_library(caplog):
+    chosen = book("09: Welt der Piraten / Schiffe")
+    client = client_with_books()
+    first_page = [book(f"Unrelated {number}") for number in range(100)]
+    client.music.get_library_audiobooks.side_effect = [[], first_page, [chosen]]
+    with caplog.at_level("INFO"), v.user_route("echo", "child-user"):
+        assert await v.find_audiobook(client, "welt der piraten") is chosen
+    client.music.search.assert_awaited_once_with(
+        "welt der piraten",
+        media_types=[MediaType.AUDIOBOOK],
+        limit=25,
+        library_only=False,
+        user="child-user",
+    )
+    assert client.music.get_library_audiobooks.await_count == 3
+    assert client.music.get_library_audiobooks.await_args_list[0].kwargs == {
+        "search": "welt der piraten",
+        "limit": 25,
+        "user": "child-user",
+    }
+    for offset, actual in zip(
+        (0, 100), client.music.get_library_audiobooks.await_args_list[1:], strict=True
+    ):
+        assert actual.kwargs == {
+            "limit": 100,
+            "offset": offset,
+            "order_by": "sort_name",
+            "user": "child-user",
+        }
+    assert "scanned=101" in caplog.text
+    assert "user=child-user" in caplog.text
+    assert "welt der piraten" in caplog.text
 
 
 @run_async
@@ -278,6 +524,56 @@ def test_announce_audiobook_handles_string_authors():
     )
 
 
+def test_announce_audiobook_in_german():
+    item = book("Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina",))
+    assert v.announce("audiobook", item, "de-DE") == (
+        "Ich spiele Folge 113: Der rätselhafte Fund von Bibi und Tina."
+    )
+    assert v.announce("audiobook", item, "en-US") == (
+        "Playing the audiobook Folge 113: Der rätselhafte Fund by Bibi und Tina."
+    )
+
+
+@run_async
+async def test_prepare_german_audiobook_response(monkeypatch):
+    item = book("Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina",))
+    client = client_with_books(catalogue=[item])
+
+    @asynccontextmanager
+    async def connection():
+        yield client
+
+    monkeypatch.setattr(v, "connection", connection)
+    selection = await v.prepare_music(
+        "echo", "Der rätselhafte Fund", kind="audiobook", locale="de-DE"
+    )
+    assert selection["announcement"] == (
+        "Ich spiele Folge 113: Der rätselhafte Fund von Bibi und Tina."
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (v.AudiobookNotFound("not found"), "Ich konnte das Hörspiel nicht finden."),
+        (
+            v.AudiobookAmbiguous("multiple"),
+            "Ich habe mehrere Hörspiele gefunden. Bitte nenne den genaueren Titel.",
+        ),
+    ],
+)
+def test_german_audiobook_lookup_errors_are_localized(error, expected):
+    hi = handler_input("PlayAudiobookIntent", "Bibi Tina 113")
+    hi.request_envelope.request.locale = "de-DE"
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(v, "prepare_music", AsyncMock(side_effect=error)) as prepare,
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    assert prepare.await_args.kwargs["locale"] == "de-DE"
+    assert hi.response_builder.speak.call_args.args[0] == expected
+
+
 def test_audiobook_intent_is_registered():
     assert v.MUSIC_INTENTS["PlayAudiobookIntent"] == "audiobook"
     assert "PlayAudiobookIntent" in v.HANDLED_INTENTS
@@ -286,7 +582,7 @@ def test_audiobook_intent_is_registered():
 def test_empty_audiobook_query_asks_for_a_title():
     hi = handler_input("PlayAudiobookIntent", "")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v.threading, "Thread") as thread,
     ):
         v.VoiceMusicHandler().handle(hi)
@@ -299,7 +595,7 @@ def test_empty_audiobook_query_asks_for_a_title():
 def test_audiobook_intent_announces_and_starts_playback():
     hi = handler_input("PlayAudiobookIntent", "Papis Pony")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v.threading, "Thread") as thread,
         patch.object(
             v,

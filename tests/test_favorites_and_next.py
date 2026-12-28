@@ -215,7 +215,7 @@ async def test_play_next_needs_something_playing(connected):
 def test_play_next_answers_with_the_song_and_keeps_pending_starts():
     hi = handler_input("PlayNextIntent", "Teardrop")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "play_next", AsyncMock(return_value="Teardrop")),
         patch.object(v.playback_requests, "begin") as begin,
         patch.object(v.threading, "Thread") as thread,
@@ -240,7 +240,7 @@ def test_song_changes_answer_first_and_finish_in_the_background(intent, args):
     hi = handler_input(intent)
     change = AsyncMock()
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v, "plan_song_change", AsyncMock(return_value=("Adding A.", change))
         ) as plan,
@@ -261,7 +261,7 @@ def test_song_changes_answer_first_and_finish_in_the_background(intent, args):
 def test_song_already_in_that_state_starts_no_background_work():
     hi = handler_input("AddToLibraryIntent")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v,
             "plan_song_change",
@@ -283,7 +283,7 @@ def test_favorites_start_in_the_background():
         "announcement": "Playing your favorites.",
     }
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "prepare_music", AsyncMock(return_value=selection)) as prep,
         patch.object(v.threading, "Thread") as thread,
     ):
@@ -344,7 +344,7 @@ def test_redelivered_play_next_does_not_queue_the_song_twice():
     hi.request_envelope.request.request_id = "amzn1.echo-api.request.1"
     play_next = AsyncMock(return_value="Teardrop")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "play_next", play_next),
     ):
         v.VoiceMusicHandler().handle(hi)
