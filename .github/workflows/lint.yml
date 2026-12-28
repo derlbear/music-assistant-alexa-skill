@@ -37,4 +37,4 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Run prek
-        run: .venv/bin/prek run --all-files --show-diff-on-failure
+        run: .venv/bin/prek run --all-files
