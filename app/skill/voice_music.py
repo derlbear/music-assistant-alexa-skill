@@ -1532,14 +1532,13 @@ class VoiceMusicHandler(AbstractRequestHandler):
             german_book = name == "PlayAudiobookIntent" and is_german(
                 getattr(handler_input.request_envelope.request, "locale", None)
             )
+            if german_book:
+                return say(
+                    response, "Bitte ordne diesem Echo zuerst ein Wiedergabegerät zu."
+                )
             return say(
                 response,
-                "Bitte ordne diesem Echo zuerst ein Wiedergabegerät zu."
-                if german_book
-                else (
-                    "Please map this Echo to its player in the bridge devices page "
-                    "first."
-                ),
+                "Please map this Echo to its player in the bridge devices page first.",
             )
         with user_route(player, user_id):
             return self._dispatch(handler_input, response, player, name, query)
@@ -1707,23 +1706,25 @@ class VoiceMusicHandler(AbstractRequestHandler):
                 return say(response, "Ich konnte das Hörspiel nicht vorbereiten.")
             return say(response, str(exc))
         except TimeoutError:
+            if german_book:
+                return say(
+                    response,
+                    "Die Suche hat zu lange gedauert. Bitte versuche es noch einmal.",
+                )
             return say(
                 response,
-                "Die Suche hat zu lange gedauert. Bitte versuche es noch einmal."
-                if german_book
-                else (
-                    "Music Assistant took too long to find that music. "
-                    "Please try again."
-                ),
+                "Music Assistant took too long to find that music. Please try again.",
             )
         except Exception:
             logger.exception("Music selection failed")
+            if german_book:
+                return say(
+                    response,
+                    "Ich konnte das Hörspiel gerade nicht vorbereiten. "
+                    "Bitte versuche es noch einmal.",
+                )
             return say(
-                response,
-                "Ich konnte das Hörspiel gerade nicht vorbereiten. "
-                "Bitte versuche es noch einmal."
-                if german_book
-                else "I could not prepare that music right now. Please try again."
+                response, "I could not prepare that music right now. Please try again."
             )
 
         return start_after_answer(

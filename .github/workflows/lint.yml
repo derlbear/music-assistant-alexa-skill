@@ -38,3 +38,7 @@ jobs:
 
       - name: Run prek
         run: .venv/bin/prek run --all-files
+
+      - name: Show formatting diff
+        if: failure()
+        run: git diff --
