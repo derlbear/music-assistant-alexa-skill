@@ -375,6 +375,7 @@ async def test_full_catalogue_search_deduplicates_and_excludes_unavailable(monke
         option=QueueOption.REPLACE,
         radio_mode=False,
         shuffle=False,
+        start_position=0,
     )
 
 

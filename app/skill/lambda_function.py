@@ -522,7 +522,9 @@ class ResumeIntentHandler(AbstractRequestHandler):
         if player_id and voice_music.music_assistant_configured():
             with voice_music.user_route(player_id, user_id):
                 resumed = voice_music.resume_for_alexa(
-                    handler_input.response_builder, player_id
+                    handler_input.response_builder,
+                    player_id,
+                    supports_apl=_supports_apl(handler_input),
                 )
             if resumed is not None:
                 return resumed

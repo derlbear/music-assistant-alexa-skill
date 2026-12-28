@@ -689,11 +689,16 @@ async def prepare_music(
             "announcement": announcement,
             "radio": recommended or kind == "track",
             "recommended": recommended,
+            "start_from_beginning": kind == "audiobook",
         }
 
 
-async def play_without_radio(client, queue_id, media, option):
+async def play_without_radio(
+    client, queue_id, media, option, *, start_from_beginning=False
+):
     # Explicit False prevents inherited shuffle on finite selections.
+    # A new audiobook request starts at zero rather than its saved bookmark.
+    position_args = {"start_position": 0} if start_from_beginning else {}
     await playback_requests.write(
         client.send_command,
         "player_queues/play_media",
@@ -702,6 +707,7 @@ async def play_without_radio(client, queue_id, media, option):
         option=option,
         radio_mode=False,
         shuffle=False,
+        **position_args,
         **user_args(),
     )
 
@@ -722,7 +728,13 @@ async def play_music_selection(selection):
     """Start already resolved music without repeating the search."""
     queue_id, media = selection["queue_id"], selection["media"]
     async with connection() as client:
-        await play_without_radio(client, queue_id, media, QueueOption.REPLACE)
+        await play_without_radio(
+            client,
+            queue_id,
+            media,
+            QueueOption.REPLACE,
+            start_from_beginning=selection.get("start_from_beginning", False),
+        )
         if not selection["radio"]:
             return
         # A dynamic mix can choose any of its tracks first, even with a
@@ -1436,7 +1448,7 @@ MA_UNREACHABLE = (
 )
 
 
-def resume_for_alexa(response, player):
+def resume_for_alexa(response, player, supports_apl=False):
     """Alexa's own resume: continue the MA queue silently, with a fresh stream.
 
     The stream the Echo had before may be gone after a break, and MA's play button for
@@ -1444,7 +1456,7 @@ def resume_for_alexa(response, player):
     None when MA can't be reached, so the caller can replay the stored stream instead.
     """
     try:
-        queue_id, _current = run_now(
+        queue_id, current = run_now(
             lambda: prepare_resume(player, refuse_playing=False), 5
         )
     except ValueError as exc:
@@ -1457,12 +1469,38 @@ def resume_for_alexa(response, player):
         return say(
             response, "I could not resume your music right now. Please try again."
         )
+    from . import util
+
+    media = getattr(current, "media_item", None)
+    if getattr(media, "media_type", None) == MediaType.AUDIOBOOK and not (
+        supports_apl and util.apl_enabled()
+    ):
+        return resume_native_audiobook(response, player, queue_id)
     run_after_response(
         player,
         "voice-playback",
         playback_requests.begin(player),
         lambda: resume_queue(queue_id),
     )
+    return response.set_should_end_session(True).response
+
+
+def resume_native_audiobook(response, player, queue_id):
+    """Use a fresh MA push directly in the resume response, without a second skill call."""
+    import shared_store
+
+    from . import util
+
+    ticket = playback_requests.begin(player)
+    handoff = shared_store.begin_resume_handoff(player)
+    run_after_response(player, "voice-playback", ticket, lambda: resume_queue(queue_id))
+    url = shared_store.wait_resume_stream(player, handoff, timeout=2.0)
+    if url and playback_requests.current(ticket):
+        logger.info("Using fresh stream in native audiobook resume for %s", player)
+        return util.play(
+            url=url, offset=0, text=None, response_builder=response, validate=False
+        )
+    # A slow push is no longer claimed and MA invokes the usual PlayAudio intent.
     return response.set_should_end_session(True).response
 
 
