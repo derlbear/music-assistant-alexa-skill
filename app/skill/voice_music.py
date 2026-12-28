@@ -337,6 +337,10 @@ class AudiobookNotFound(ValueError):
     """No available audiobook matched the requested title."""
 
 
+class AudiobookAmbiguous(ValueError):
+    """More than one available audiobook matched equally well."""
+
+
 def select_audiobook(candidates, query, *, aliases=()):
     """Prefer exact titles, scoped series/episode matches, then substrings."""
     requested = normalized(query)
@@ -392,7 +396,7 @@ def select_audiobook(candidates, query, *, aliases=()):
         if len(matches) == 1:
             return next(iter(matches.values()))
         if len(matches) > 1:
-            raise ValueError(
+            raise AudiobookAmbiguous(
                 "I found more than one audiobook for that title. Please be more specific."
             )
     raise AudiobookNotFound("I could not find that audiobook.")
@@ -619,9 +623,16 @@ def artist_names(item):
     return ", ".join(name for name in names if name)
 
 
-def announce(kind, item):
+def is_german(locale):
+    return isinstance(locale, str) and locale.lower().startswith("de-")
+
+
+def announce(kind, item, locale=None):
     """Say what was found, so a different match than intended is noticed right away."""
     artists = artist_names(item)
+    if kind == "audiobook" and is_german(locale):
+        by = " von " + artists if artists else ""
+        return "Ich spiele " + item.name + by + "."
     by = " by " + artists if artists else ""
     return {
         "track": "Playing " + item.name + by,
@@ -632,7 +643,9 @@ def announce(kind, item):
     }[kind] + "."
 
 
-async def prepare_music(player_id, query="", kind="track", recommended=False):
+async def prepare_music(
+    player_id, query="", kind="track", recommended=False, locale=None
+):
     """Resolve without changing playback, while Alexa can report search errors."""
     async with connection() as client:
         queue = await active_queue(client, player_id)
@@ -659,7 +672,7 @@ async def prepare_music(player_id, query="", kind="track", recommended=False):
                 item = await find_music(client, query, kind)
             name = item.name
             media = item.uri
-            announcement = announce(kind, item)
+            announcement = announce(kind, item, locale)
             if kind == "artist" and not user_args():
                 tracks = await client.music.get_artist_tracks(
                     item.item_id, item.provider
@@ -1516,9 +1529,17 @@ class VoiceMusicHandler(AbstractRequestHandler):
         player, user_id = device_mapping.get_route(device_id)
         response = handler_input.response_builder
         if not player:
+            german_book = name == "PlayAudiobookIntent" and is_german(
+                getattr(handler_input.request_envelope.request, "locale", None)
+            )
             return say(
                 response,
-                "Please map this Echo to its player in the bridge devices page first.",
+                "Bitte ordne diesem Echo zuerst ein Wiedergabegerät zu."
+                if german_book
+                else (
+                    "Please map this Echo to its player in the bridge devices page "
+                    "first."
+                ),
             )
         with user_route(player, user_id):
             return self._dispatch(handler_input, response, player, name, query)
@@ -1528,6 +1549,10 @@ class VoiceMusicHandler(AbstractRequestHandler):
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():
             if name == "PlayAudiobookIntent":
+                if is_german(
+                    getattr(handler_input.request_envelope.request, "locale", None)
+                ):
+                    return say(response, "Bitte nenne ein Hörspiel oder Hörbuch.")
                 return say(response, "Please say an audiobook or audio drama name.")
             return say(response, "Please say a song, artist, album or playlist name.")
         if name == "PlayNextIntent":
@@ -1540,7 +1565,8 @@ class VoiceMusicHandler(AbstractRequestHandler):
             return self._resume(response, player)
         if name == "PlaySimilarIntent":
             return self._similar(response, player)
-        return self._play_music(response, player, name, query)
+        locale = getattr(handler_input.request_envelope.request, "locale", None)
+        return self._play_music(response, player, name, query, locale=locale)
 
     def _start_radio(self, response, player, name, query):
         try:
@@ -1652,7 +1678,9 @@ class VoiceMusicHandler(AbstractRequestHandler):
             lambda: play_similar(player),
         )
 
-    def _play_music(self, response, player, name, query):
+    def _play_music(self, response, player, name, query, locale=None):
+        german_book = name == "PlayAudiobookIntent" and is_german(locale)
+        locale_args = {"locale": locale} if german_book else {}
         try:
             selection = run_now(
                 lambda: prepare_music(
@@ -1662,20 +1690,40 @@ class VoiceMusicHandler(AbstractRequestHandler):
                     if name == "PlayFavoritesIntent"
                     else MUSIC_INTENTS.get(name, "track"),
                     recommended=name == "PlayRecommendedIntent",
+                    **locale_args,
                 ),
                 6,
             )
         except ValueError as exc:
+            if german_book:
+                if isinstance(exc, AudiobookNotFound):
+                    return say(response, "Ich konnte das Hörspiel nicht finden.")
+                if isinstance(exc, AudiobookAmbiguous):
+                    return say(
+                        response,
+                        "Ich habe mehrere Hörspiele gefunden. "
+                        "Bitte nenne den genaueren Titel.",
+                    )
+                return say(response, "Ich konnte das Hörspiel nicht vorbereiten.")
             return say(response, str(exc))
         except TimeoutError:
             return say(
                 response,
-                "Music Assistant took too long to find that music. Please try again.",
+                "Die Suche hat zu lange gedauert. Bitte versuche es noch einmal."
+                if german_book
+                else (
+                    "Music Assistant took too long to find that music. "
+                    "Please try again."
+                ),
             )
         except Exception:
             logger.exception("Music selection failed")
             return say(
-                response, "I could not prepare that music right now. Please try again."
+                response,
+                "Ich konnte das Hörspiel gerade nicht vorbereiten. "
+                "Bitte versuche es noch einmal."
+                if german_book
+                else "I could not prepare that music right now. Please try again."
             )
 
         return start_after_answer(

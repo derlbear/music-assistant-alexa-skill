@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Send player commands to Music Assistant via music_assistant_client.
 
-Next/Previous/StartOver are safe to send unconditionally: MA handles them
-at the queue level and reacts by pushing new content via /ma/push-url,
+Next/Previous seek to chapter boundaries for audiobooks and podcast episodes.
+Other Next/Previous/StartOver commands operate on queue items, and MA reacts
+by pushing new content via /ma/push-url,
 not by speaking a command-like phrase.
 
 Pause/Stop/Resume are different: the `alexa` MA player provider
@@ -17,6 +18,7 @@ for these unconditionally.
 
 import asyncio
 import logging
+import math
 import threading
 import time
 
@@ -27,6 +29,7 @@ from music_assistant_client.exceptions import (
     ConnectionFailed,
     InvalidServerVersion,
 )
+from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MusicAssistantError
 
 from env_secrets import get_env_secret
@@ -71,6 +74,59 @@ def is_echo_of_ma_command(device_id, command):
     return expires_at is not None and expires_at >= time.time()
 
 
+async def _seek_relative_chapter(client, queue, offset):
+    """Seek within chaptered media, not to another queue item.
+
+    Return False for ordinary tracks so their existing transport controls
+    remain unchanged. Never jump to another book when chapters are missing.
+    """
+    media = getattr(getattr(queue, "current_item", None), "media_item", None)
+    if getattr(media, "media_type", None) not in (
+        MediaType.AUDIOBOOK,
+        MediaType.PODCAST_EPISODE,
+    ):
+        return False
+
+    duration = getattr(queue.current_item, "duration", None)
+    chapters = getattr(getattr(media, "metadata", None), "chapters", None) or []
+    starts = sorted(
+        {
+            int(chapter.start)
+            for chapter in chapters
+            if math.isfinite(chapter.start)
+            and chapter.start >= 0
+            and (not duration or chapter.start < duration)
+        }
+    )
+    if not starts:
+        logger.warning("Missing chapter metadata for active queue %s", queue.queue_id)
+        raise ValueError("The current audiobook has no chapter information.")
+    elapsed = queue.corrected_elapsed_time
+    if not math.isfinite(elapsed):
+        raise ValueError("The current chapter position is unavailable.")
+
+    if offset > 0:
+        target = next((start for start in starts if start > elapsed), None)
+        if target is None:
+            logger.info("Already at last chapter for active queue %s", queue.queue_id)
+            return True
+    else:
+        current = max(
+            (index for index, start in enumerate(starts) if start <= elapsed),
+            default=0,
+        )
+        target = starts[current - 1] if current else 0
+    logger.info(
+        "Chapter seek queue=%s elapsed=%.2f target=%d direction=%d",
+        queue.queue_id,
+        elapsed,
+        target,
+        offset,
+    )
+    await client.player_queues.seek(queue.queue_id, target)
+    return True
+
+
 async def _play_relative_index(client, player_id, offset):
     """Jump the active queue to current_index + offset (clamped to 0).
 
@@ -81,6 +137,8 @@ async def _play_relative_index(client, player_id, offset):
     current track (used for AMAZON.StartOverIntent).
     """
     queue = await client.player_queues.get_active_queue(player_id)
+    if offset == -1 and await _seek_relative_chapter(client, queue, offset):
+        return
     if queue is None or queue.current_index is None:
         raise ValueError(f"No active queue/current track for player {player_id}")
     target_index = max(queue.current_index + offset, 0)
@@ -93,7 +151,9 @@ async def _send_command(server_url, token, player_id, command):
         MusicAssistantClient(server_url, session, token=token) as client,
     ):
         if command == "next":
-            await client.players.next_track(player_id)
+            queue = await client.player_queues.get_active_queue(player_id)
+            if not await _seek_relative_chapter(client, queue, 1):
+                await client.players.next_track(player_id)
         elif command == "previous":
             await _play_relative_index(client, player_id, -1)
         elif command == "start_over":

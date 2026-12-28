@@ -523,6 +523,56 @@ def test_announce_audiobook_handles_string_authors():
     )
 
 
+def test_announce_audiobook_in_german():
+    item = book("Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina",))
+    assert v.announce("audiobook", item, "de-DE") == (
+        "Ich spiele Folge 113: Der rätselhafte Fund von Bibi und Tina."
+    )
+    assert v.announce("audiobook", item, "en-US") == (
+        "Playing the audiobook Folge 113: Der rätselhafte Fund by Bibi und Tina."
+    )
+
+
+@run_async
+async def test_prepare_german_audiobook_response(monkeypatch):
+    item = book("Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina",))
+    client = client_with_books(catalogue=[item])
+
+    @asynccontextmanager
+    async def connection():
+        yield client
+
+    monkeypatch.setattr(v, "connection", connection)
+    selection = await v.prepare_music(
+        "echo", "Der rätselhafte Fund", kind="audiobook", locale="de-DE"
+    )
+    assert selection["announcement"] == (
+        "Ich spiele Folge 113: Der rätselhafte Fund von Bibi und Tina."
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (v.AudiobookNotFound("not found"), "Ich konnte das Hörspiel nicht finden."),
+        (
+            v.AudiobookAmbiguous("multiple"),
+            "Ich habe mehrere Hörspiele gefunden. Bitte nenne den genaueren Titel.",
+        ),
+    ],
+)
+def test_german_audiobook_lookup_errors_are_localized(error, expected):
+    hi = handler_input("PlayAudiobookIntent", "Bibi Tina 113")
+    hi.request_envelope.request.locale = "de-DE"
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(v, "prepare_music", AsyncMock(side_effect=error)) as prepare,
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    assert prepare.await_args.kwargs["locale"] == "de-DE"
+    assert hi.response_builder.speak.call_args.args[0] == expected
+
+
 def test_audiobook_intent_is_registered():
     assert v.MUSIC_INTENTS["PlayAudiobookIntent"] == "audiobook"
     assert "PlayAudiobookIntent" in v.HANDLED_INTENTS
