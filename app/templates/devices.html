@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block title %}Device mappings{% endblock %}
 {% block heading %}Device mappings{% endblock %}
-{% block description %}Choose which Music Assistant player each Echo controls.{% endblock %}
+{% block description %}Choose which Music Assistant player and optional user each Echo controls.{% endblock %}
 {% block page_actions %}{% include '_refresh_button.html' %}{% endblock %}
 {% block content %}
 <div class="ma-note" style="margin:0 0 22px">To discover another Echo, say “Alexa, ask Music Assistant for help” on that device, then refresh this page.</div>
@@ -35,6 +35,20 @@
         {% else %}
         <input type="text" name="player_id" value="{{ device.player_id }}" placeholder="MA player_id" />
         <small>Music Assistant's player list is unavailable, so the raw player ID is asked for.</small>
+        {% endif %}
+      </label>
+      <label class="ma-field">Music Assistant user
+        {% if device.user_options is not none %}
+        <select name="user_id">
+          <option value="">— Use bridge account (default) —</option>
+          {% for option in device.user_options %}
+          <option value="{{ option.value }}"{{ ' selected' if option.selected else '' }}>{{ option.label }}</option>
+          {% endfor %}
+        </select>
+        <small>Search and playback use this user's Music Assistant profile.</small>
+        {% else %}
+        <small>Music Assistant's user list is unavailable. Existing user mapping is retained.</small>
+        {% if device.user_id %}<p>{{ device.user_id }}</p>{% endif %}
         {% endif %}
       </label>
       <div class="ma-actions"><button class="ma-button ma-primary" type="submit">Save mapping</button></div>

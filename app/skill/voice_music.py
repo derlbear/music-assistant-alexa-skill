@@ -8,7 +8,8 @@ import secrets
 import threading
 import time
 import unicodedata
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar, copy_context
 from xml.sax.saxutils import escape
 
 import aiohttp
@@ -46,6 +47,24 @@ _play_next_lock = threading.Lock()
 _recent_play_next = {}
 
 
+# Requests and their deferred workers must not share mutable user state.
+_route = ContextVar("ma_voice_route", default=(None, None))
+
+
+@contextmanager
+def user_route(player_id, user_id):
+    token = _route.set((player_id, user_id))
+    try:
+        yield
+    finally:
+        _route.reset(token)
+
+
+def user_args():
+    user_id = _route.get()[1]
+    return {"user": user_id} if user_id else {}
+
+
 @asynccontextmanager
 async def connection():
     server = get_env_secret("MA_API_URL")
@@ -56,6 +75,18 @@ async def connection():
         aiohttp.ClientSession() as session,
         MusicAssistantClient(server, session, token=token) as client,
     ):
+        player_id, user_id = _route.get()
+        if user_id:
+            # Older schemas do not consistently support impersonation on reads.
+            if client.server_info is None or client.server_info.schema_version < 35:
+                raise ValueError(
+                    "This Music Assistant version cannot use mapped users."
+                )
+            user = await client.auth.get_user(user_id)
+            if user is None or not user.enabled or user.user_id != user_id:
+                raise ValueError("The mapped Music Assistant user is unavailable.")
+            if user.player_filter and player_id not in user.player_filter:
+                raise ValueError("The mapped user cannot access this player.")
         yield client
 
 
@@ -181,7 +212,7 @@ def select_audiobook(candidates, query, *, aliases=()):
 async def find_audiobook(client, query):
     """Search the full catalogue plus the library, deduplicating shared items."""
     # Without a background listener, the client reads each reply directly.
-    library = await client.music.get_library_audiobooks(search=query, limit=25)
+    library = await client.music.get_library_audiobooks(search=query, limit=25, **user_args())
     requested = normalized(query)
     exact_library = [
         item
@@ -192,7 +223,11 @@ async def find_audiobook(client, query):
     try:
         async with asyncio.timeout(2 if exact_library else None):
             catalogue = await client.music.search(
-                query, media_types=[MediaType.AUDIOBOOK], limit=25, library_only=False
+                query,
+                media_types=[MediaType.AUDIOBOOK],
+                limit=25,
+                library_only=False,
+                **user_args(),
             )
     except TimeoutError:
         candidates, _ = group_audiobooks(exact_library)
@@ -249,7 +284,7 @@ async def find_music(client, query, kind):
     candidates = []
     for search in searches:
         results = await client.music.search(
-            search, media_types=[MediaType(kind)], limit=25
+            search, media_types=[MediaType(kind)], limit=25, **user_args()
         )
         items = getattr(
             results, {"track": "tracks", "artist": "artists", "album": "albums"}[kind]
@@ -331,7 +366,7 @@ async def prepare_music(player_id, query="", kind="track", recommended=False):
         else:
             if kind == "playlist":
                 playlists = await client.music.get_library_playlists(
-                    search=query, limit=20
+                    search=query, limit=20, **user_args()
                 )
                 item = choose_playlist(
                     [item for item in playlists if getattr(item, "available", True)],
@@ -342,7 +377,7 @@ async def prepare_music(player_id, query="", kind="track", recommended=False):
             name = item.name
             media = item.uri
             announcement = announce(kind, item)
-            if kind == "artist":
+            if kind == "artist" and not user_args():
                 tracks = await client.music.get_artist_tracks(
                     item.item_id, item.provider
                 )
@@ -371,6 +406,7 @@ async def play_without_radio(client, queue_id, media, option):
         option=option,
         radio_mode=False,
         shuffle=False,
+        **user_args(),
     )
 
 
@@ -382,6 +418,7 @@ async def start_mix(client, queue_id, seed):
         seed,
         option=QueueOption.REPLACE_NEXT,
         radio_mode=True,
+        **user_args(),
     )
 
 
@@ -424,13 +461,13 @@ async def play_next(player_id, query):
             raise ValueError("Nothing is playing. Ask me to play the song instead.")
         track = await find_music(client, query, "track")
         await client.player_queues.play_media(
-            queue.queue_id, track.uri, option=QueueOption.NEXT
+            queue.queue_id, track.uri, option=QueueOption.NEXT, **user_args()
         )
         return track.name
 
 
 async def favorite_tracks(client):
-    tracks = await client.music.get_library_tracks(favorite=True, limit=500)
+    tracks = await client.music.get_library_tracks(favorite=True, limit=500, **user_args())
     uris = [track.uri for track in tracks if getattr(track, "available", True)]
     if not uris:
         raise ValueError(
@@ -475,6 +512,11 @@ async def plan_song_change(player_id, collection, add):
     it answers, which can outlast Alexa's response deadline, so the change itself
     runs after the response.
     """
+    if user_args():
+        # Client 1.6.0 exposes no impersonation for these mutations.
+        raise ValueError(
+            "Please manage favorites and library changes in Music Assistant."
+        )
     async with connection() as client:
         queue = await active_queue(client, player_id)
         track = getattr(getattr(queue, "current_item", None), "media_item", None)
@@ -519,7 +561,7 @@ async def library_tracks(client):
     """Random available favorites, or else random library tracks."""
     for favorite in (True, None):
         tracks = await client.music.get_library_tracks(
-            favorite=favorite, limit=50, order_by="random"
+            favorite=favorite, limit=50, order_by="random", **user_args()
         )
         tracks = [track for track in tracks if getattr(track, "available", True)]
         if tracks:
@@ -595,7 +637,8 @@ def song_label(name, artists):
 
 async def recommended_seed(client):
     """Uniform choice from all unique playable recommendation songs: (uri, label)."""
-    rows = await client.music.recommendations()
+    # Recommendations do not accept a user; use the filtered library instead.
+    rows = [] if user_args() else await client.music.recommendations()
     tracks = []
     # Without a background listener this short-lived MA client receives each
     # reply inline. Concurrent commands would read the same WebSocket at once.
@@ -698,7 +741,7 @@ async def saved_stations(client):
     stations = []
     offset = 0
     while True:
-        page = await client.music.get_library_radios(limit=500, offset=offset)
+        page = await client.music.get_library_radios(limit=500, offset=offset, **user_args())
         stations.extend(item for item in page if getattr(item, "available", True))
         if len(page) < 500:
             break
@@ -754,6 +797,7 @@ async def station_for(client, stations, action, query, current, queue):
             media_types=[MediaType.RADIO],
             queue_id=queue.queue_id,
             fully_played_only=False,
+            **({"userid": _route.get()[1]} if user_args() else {}),
         )
         selected = next(
             (
@@ -1167,7 +1211,8 @@ def run_after_response(player, name, ticket, work):
         except Exception:
             logger.exception("Background %s failed for %s", name, player)
 
-    threading.Thread(target=run, name=name, daemon=True).start()
+    context = copy_context()
+    threading.Thread(target=lambda: context.run(run), name=name, daemon=True).start()
 
 
 class VoiceMusicHandler(AbstractRequestHandler):
@@ -1181,13 +1226,17 @@ class VoiceMusicHandler(AbstractRequestHandler):
         slot = (handler_input.request_envelope.request.intent.slots or {}).get("query")
         query = getattr(slot, "value", "") or ""
         device_id = handler_input.request_envelope.context.system.device.device_id
-        player = device_mapping.get_player_for_device(device_id)
+        player, user_id = device_mapping.get_route(device_id)
         response = handler_input.response_builder
         if not player:
             return say(
                 response,
                 "Please map this Echo to its player in the bridge devices page first.",
             )
+        with user_route(player, user_id):
+            return self._dispatch(handler_input, response, player, name, query)
+
+    def _dispatch(self, handler_input, response, player, name, query):
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():

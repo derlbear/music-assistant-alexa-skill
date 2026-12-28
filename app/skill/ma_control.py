@@ -201,3 +201,33 @@ def send_player_command(player_id, command):
     finally:
         if locked:
             lock.release()
+
+
+async def _fetch_users(server_url, token):
+    async with (
+        asyncio.timeout(5),
+        aiohttp.ClientSession() as session,
+        MusicAssistantClient(server_url, session, token=token) as client,
+    ):
+        return await client.auth.list_users()
+
+
+def list_ma_users():
+    """Only expose enabled user IDs and names, never credentials."""
+    server_url = get_env_secret("MA_API_URL")
+    token = get_env_secret("MA_API_TOKEN")
+    if not server_url or not token:
+        return None
+    try:
+        users = asyncio.run(_fetch_users(server_url, token))
+        return sorted(
+            [
+                {"user_id": user.user_id, "name": user.display_name or user.username}
+                for user in users
+                if user.enabled
+            ],
+            key=lambda user: user["name"].casefold(),
+        )
+    except Exception:
+        logger.warning("Could not list Music Assistant users")
+        return None

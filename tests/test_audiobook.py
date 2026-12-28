@@ -286,7 +286,7 @@ def test_audiobook_intent_is_registered():
 def test_empty_audiobook_query_asks_for_a_title():
     hi = handler_input("PlayAudiobookIntent", "")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v.threading, "Thread") as thread,
     ):
         v.VoiceMusicHandler().handle(hi)
@@ -299,7 +299,7 @@ def test_empty_audiobook_query_asks_for_a_title():
 def test_audiobook_intent_announces_and_starts_playback():
     hi = handler_input("PlayAudiobookIntent", "Papis Pony")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v.threading, "Thread") as thread,
         patch.object(
             v,

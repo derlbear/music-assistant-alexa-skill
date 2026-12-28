@@ -221,6 +221,16 @@ Returns local API health and the saved personal-skill deployment result, includi
 
 Alexa's Custom Skill API only exposes an opaque, per-skill device id in each request — there is no way to resolve it to a friendly device name or to a Music Assistant player. This page lets you pair each Echo's device id with the corresponding MA `player_id` so voice controls can be routed to the right player. To pair a new device: trigger any voice command from it (e.g. "next"), reload this page (it lists every device id seen in the current session), then enter the matching MA player_id.
 
+Optionally select a **Music Assistant user** on the same device mapping.
+The bridge token must have permission to list and impersonate MA users
+(API schema 35 or newer). Search, audiobook and playlist selection, favorite
+playback and new queue items then use that user's context. Unassigned devices
+retain the bridge account. Existing assignments are retained when the user
+list is unavailable. An unavailable or disabled mapped user is not replaced
+with the bridge user. For mapped users, recommendations use their filtered
+library; adding/removing favorites or library items via voice is unavailable
+with the current client API.
+
 Next, Previous and StartOver route to the mapped MA player. Pause, Stop and Resume retain Alexa-side playback control and also synchronize the mapped MA player when MA control credentials are configured. One-shot echo suppression prevents commands spoken back by the MA `alexa` player provider through `alexapy` from being sent to MA again. Basic playback does not require MA control credentials. Persist `DEVICE_MAPPING_PATH` for standalone deployments; the maintained add-on uses `/data/device_players.json`.
 
 ### TLS and proxy checks
