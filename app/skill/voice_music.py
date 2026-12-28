@@ -113,6 +113,12 @@ _EPISODE_LABEL = re.compile(
 
 
 _NUMBERED_TITLE = re.compile(r"^\s*(\d+)\s*:\s*")
+_TRAILING_EPISODE = re.compile(r"^(.+?)\s+(\d+)\s*$")
+_SERIES_CONJUNCTION = re.compile(r"\b(?:und|and)\b|&", re.I)
+
+
+def series_key(value):
+    return normalized(_SERIES_CONJUNCTION.sub(" ", value))
 
 
 def audiobook_parts(name):
@@ -124,10 +130,51 @@ def audiobook_parts(name):
     if match is None:
         return "", None, normalized(name)
     return (
-        normalized(name[: match.start()]),
+        series_key(name[: match.start()]),
         int(match.group(1)),
         normalized(name[match.end() :]),
     )
+
+
+def audiobook_request_parts(query):
+    """Also accept a spoken series followed directly by an episode number."""
+    series, episode, title = audiobook_parts(query)
+    if episode is None and (match := _TRAILING_EPISODE.match(query)):
+        return series_key(match.group(1)), int(match.group(2)), ""
+    return series, episode, title
+
+
+def audiobook_author_keys(item):
+    authors = getattr(item, "authors", None) or []
+    if isinstance(authors, str):
+        authors = [authors]
+    names = (
+        entry if isinstance(entry, str) else getattr(entry, "name", "")
+        for entry in authors
+    )
+    return {
+        series_key(part)
+        for name in names
+        if name
+        for part in re.split(r"\s*/\s*", name)
+        if part
+    }
+
+
+def compact_episode_query(query):
+    """Build the provider-friendly series + number query used by MA search."""
+    match = _EPISODE_LABEL.search(query)
+    if match is not None:
+        prefix = query[: match.start()].strip()
+        if not prefix:
+            return None
+        raw = f"{prefix} {match.group(1)} {query[match.end() :]}"
+    elif _TRAILING_EPISODE.match(query):
+        raw = query
+    else:
+        return None
+    compact = " ".join(_SERIES_CONJUNCTION.sub(" ", raw).split())
+    return compact if compact.casefold() != query.casefold() else None
 
 
 def shuffle(items):
@@ -177,9 +224,9 @@ class AudiobookNotFound(ValueError):
 
 
 def select_audiobook(candidates, query, *, aliases=()):
-    """Prefer exact title/episode matches, then a unique title substring."""
+    """Prefer exact titles, scoped series/episode matches, then substrings."""
     requested = normalized(query)
-    series, episode, title = audiobook_parts(query)
+    series, episode, title = audiobook_request_parts(query)
     qualifier = series + title
     names = [(item, item.name) for item in candidates] + list(aliases)
     parsed = [(item, *audiobook_parts(name)) for item, name in names]
@@ -205,6 +252,15 @@ def select_audiobook(candidates, query, *, aliases=()):
         if episode is not None:
             tiers.append(
                 [item for item, item_series, _ in eligible if qualifier == item_series]
+            )
+        if episode is not None and series:
+            tiers.append(
+                [
+                    item
+                    for item, _, item_title in eligible
+                    if series in audiobook_author_keys(item)
+                    and (not title or title in item_title)
+                ]
             )
         tiers.append(
             [
@@ -280,6 +336,35 @@ async def find_audiobook(client, query):
         try:
             chosen = select_audiobook(candidates, query, aliases=aliases)
         except AudiobookNotFound:
+            compact = compact_episode_query(query)
+            if compact:
+                alternate = await client.music.search(
+                    compact,
+                    media_types=[MediaType.AUDIOBOOK],
+                    limit=25,
+                    library_only=False,
+                    **args,
+                )
+                logger.info(
+                    "Audiobook alternate query=%r user=%s hits=%d",
+                    compact,
+                    user,
+                    len(alternate.audiobooks),
+                )
+                items.extend(alternate.audiobooks)
+                candidates, aliases = group_audiobooks(items)
+                try:
+                    chosen = select_audiobook(candidates, query, aliases=aliases)
+                except AudiobookNotFound:
+                    pass
+                else:
+                    logger.info(
+                        "Audiobook selected query=%r user=%s title=%r",
+                        query,
+                        user,
+                        chosen.name,
+                    )
+                    return chosen
             # Some providers/server filters do not return numbered or partial
             # titles. Scan at most 500 library items, within the caller's deadline.
             scanned = 0

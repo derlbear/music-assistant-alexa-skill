@@ -115,6 +115,56 @@ def test_episode_aware_exact_and_series_matching(query, names, expected):
 
 
 @pytest.mark.parametrize(
+    "query",
+    [
+        "Bibi und Tina Folge 113",
+        "Bibi & Tina Folge 113",
+        "Bibi Tina Folge 113",
+        "Bibi Tina 113",
+        "Bibi und Tina Folge 113 Der rätselhafte Fund",
+    ],
+)
+def test_series_and_episode_match_separate_author_metadata(query):
+    chosen = book(
+        "Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina", "Dirk Petrick")
+    )
+    others = [
+        book("Folge 112: Andere Geschichte", authors=("Bibi und Tina",)),
+        book("Folge 113: Andere Geschichte", authors=("Andere Reihe",)),
+    ]
+    assert v.select_audiobook([*others, chosen], query) is chosen
+
+
+def test_series_episode_matching_rejects_unrelated_or_ambiguous_author():
+    unrelated = book("Folge 113: Andere Geschichte", authors=("Andere Reihe",))
+    with pytest.raises(v.AudiobookNotFound):
+        v.select_audiobook([unrelated], "Bibi Tina 113")
+    candidates = [
+        book("Folge 113: Erste Ausgabe", authors=("Bibi und Tina",)),
+        book("Folge 113: Zweite Ausgabe", authors=("Bibi & Tina",)),
+    ]
+    with pytest.raises(ValueError, match="more than one"):
+        v.select_audiobook(candidates, "Bibi Tina 113")
+
+
+@run_async
+async def test_series_episode_retries_catalogue_with_compact_query():
+    chosen = book("Folge 113: Der rätselhafte Fund", authors=("Bibi und Tina",))
+    client = client_with_books()
+    client.music.search.side_effect = [NS(audiobooks=[]), NS(audiobooks=[chosen])]
+    with v.user_route("echo", "child-user"):
+        assert await v.find_audiobook(client, "Bibi und Tina Folge 113") is chosen
+    calls = client.music.search.await_args_list
+    assert [call.args[0] for call in calls] == [
+        "Bibi und Tina Folge 113",
+        "Bibi Tina 113",
+    ]
+    assert all(call.kwargs["user"] == "child-user" for call in calls)
+    assert all(call.kwargs["library_only"] is False for call in calls)
+    assert client.music.get_library_audiobooks.await_count == 1
+
+
+@pytest.mark.parametrize(
     ("query", "names", "message"),
     [
         (
