@@ -186,6 +186,16 @@ def test_chapter_seek_uses_absolute_positions_from_audiobook():
     client.player_queues.seek.assert_awaited_once_with("child-queue", 269)
 
 
+@pytest.mark.parametrize(
+    ("elapsed", "direction", "expected"), [(30.25, 1, 31), (65.25, -1, 31)]
+)
+def test_fractional_chapter_boundaries(elapsed, direction, expected):
+    client = SimpleNamespace(player_queues=SimpleNamespace(seek=AsyncMock()))
+    queue = _chapter_queue(elapsed, starts=(0, 30.5, 65))
+    assert asyncio.run(ma_control._seek_relative_chapter(client, queue, direction))
+    client.player_queues.seek.assert_awaited_once_with("child-queue", expected)
+
+
 def test_audiobook_last_chapter_does_not_skip_to_another_book(monkeypatch):
     client = SimpleNamespace(
         players=SimpleNamespace(next_track=AsyncMock()),

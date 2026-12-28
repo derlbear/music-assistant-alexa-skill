@@ -91,7 +91,7 @@ async def _seek_relative_chapter(client, queue, offset):
     chapters = getattr(getattr(media, "metadata", None), "chapters", None) or []
     starts = sorted(
         {
-            int(chapter.start)
+            chapter.start
             for chapter in chapters
             if math.isfinite(chapter.start)
             and chapter.start >= 0
@@ -116,6 +116,8 @@ async def _seek_relative_chapter(client, queue, offset):
             default=0,
         )
         target = starts[current - 1] if current else 0
+    # Round up only the selected boundary so playback never starts before it.
+    target = math.ceil(target)
     logger.info(
         "Chapter seek queue=%s elapsed=%.2f target=%d direction=%d",
         queue.queue_id,
