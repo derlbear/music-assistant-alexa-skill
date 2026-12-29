@@ -48,6 +48,14 @@ def claim_resume_stream(player, url):
         return True
 
 
+def cancel_resume_handoff(player, handoff):
+    """Release only this reservation, leaving a newer resume untouched."""
+    with _lock:
+        if _resume_handoffs.get(player) is handoff:
+            _resume_handoffs.pop(player, None)
+            handoff["event"].set()
+
+
 def wait_resume_stream(player, handoff, timeout):
     """Return a claimed stream, or let subsequent pushes use normal speech."""
     handoff["event"].wait(timeout)

@@ -424,11 +424,11 @@ async def find_audiobook(client, query):
             user,
             len(library),
         )
-        requested = normalized(query)
+        requested = {normalized(query), normalized(search_query)}
         exact_library = [
             item
             for item in library
-            if getattr(item, "available", True) and normalized(item.name) == requested
+            if getattr(item, "available", True) and normalized(item.name) in requested
         ]
         # Reserve time inside Alexa's response deadline when a fallback is available.
         try:
@@ -1679,8 +1679,13 @@ def resume_native_audiobook(response, player, queue_id):
 
     ticket = playback_requests.begin(player)
     handoff = shared_store.begin_resume_handoff(player, ticket)
-    run_after_response(player, "voice-playback", ticket, lambda: resume_queue(queue_id))
-    url = shared_store.wait_resume_stream(player, handoff, timeout=2.0)
+    try:
+        run_after_response(
+            player, "voice-playback", ticket, lambda: resume_queue(queue_id)
+        )
+        url = shared_store.wait_resume_stream(player, handoff, timeout=2.0)
+    finally:
+        shared_store.cancel_resume_handoff(player, handoff)
     if url and playback_requests.current(ticket):
         logger.info("Using fresh stream in native audiobook resume for %s", player)
         return util.play(

@@ -457,16 +457,26 @@ async def test_numbered_audiobook_uses_mapped_user_and_paged_library(caplog):
     assert "welt der piraten" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("query", "library_title"),
+    [
+        ("The Example", "The Example"),
+        ("Bibi und Tina Folge dreiundzwanzig", "Bibi und Tina Folge 23"),
+        ("Bibi und Tina Folge dreiundzwanzig", "Bibi und Tina Folge dreiundzwanzig"),
+    ],
+)
 @run_async
-async def test_audiobook_catalogue_deadline_preserves_exact_library_match():
-    chosen = book("The Example")
+async def test_audiobook_catalogue_deadline_preserves_exact_library_match(
+    query, library_title
+):
+    chosen = book(library_title)
     client = client_with_books(library=[chosen])
 
     async def stalled_search(*args, **kwargs):
         await asyncio.Future()
 
     client.music.search.side_effect = stalled_search
-    assert await asyncio.wait_for(v.find_audiobook(client, "The Example"), 3) is chosen
+    assert await asyncio.wait_for(v.find_audiobook(client, query), 3) is chosen
 
 
 @pytest.mark.parametrize(
@@ -489,6 +499,23 @@ async def test_audiobook_catalogue_timeout_requires_unique_available_exact_match
 
     with pytest.raises(TimeoutError):
         await v.find_audiobook(client, "The Example")
+
+
+@run_async
+async def test_spoken_episode_timeout_rejects_distinct_exact_matches():
+    client = client_with_books(
+        library=[
+            book("Bibi und Tina Folge 23", uri="library://audiobook/1"),
+            book(
+                "Bibi und Tina Folge dreiundzwanzig",
+                uri="library://audiobook/2",
+            ),
+        ]
+    )
+    client.music.search.side_effect = TimeoutError
+
+    with pytest.raises(TimeoutError):
+        await v.find_audiobook(client, "Bibi und Tina Folge dreiundzwanzig")
 
 
 @run_async
@@ -791,3 +818,50 @@ async def test_legacy_start_item_matches_the_real_pinned_client():
     args = client.send_command.await_args.kwargs
     signature(PlayerQueues.play_media).bind(None, **args)
     assert args["start_item"] == "1"
+
+
+@pytest.mark.parametrize("failure_point", ["start", "wait"])
+def test_failed_native_resume_releases_handoff(monkeypatch, failure_point):
+    import shared_store
+
+    player = f"failed-resume-{failure_point}"
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("resume failed")
+
+    if failure_point == "start":
+        monkeypatch.setattr(v.threading.Thread, "start", fail)
+    else:
+        monkeypatch.setattr(v, "run_after_response", lambda *args: None)
+        monkeypatch.setattr(shared_store, "wait_resume_stream", fail)
+
+    with pytest.raises(RuntimeError, match="resume failed"):
+        v.resume_native_audiobook(NS(), player, "queue")
+
+    assert not shared_store.claim_resume_stream(player, "https://example.com/new")
+
+
+def test_failed_native_resume_preserves_newer_handoff(monkeypatch):
+    import shared_store
+
+    player = "superseded-failed-resume"
+    newer = None
+
+    def replace_and_fail(*args):
+        nonlocal newer
+        newer = shared_store.begin_resume_handoff(player)
+        raise RuntimeError("resume failed")
+
+    monkeypatch.setattr(v, "run_after_response", replace_and_fail)
+    try:
+        with pytest.raises(RuntimeError, match="resume failed"):
+            v.resume_native_audiobook(NS(), player, "queue")
+        assert newer is not None
+        assert shared_store.claim_resume_stream(player, "https://example.com/new")
+        assert (
+            shared_store.wait_resume_stream(player, newer, timeout=0)
+            == "https://example.com/new"
+        )
+    finally:
+        if newer is not None:
+            shared_store.cancel_resume_handoff(player, newer)
