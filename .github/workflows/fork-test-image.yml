@@ -1,4 +1,5 @@
 name: Publish fork test skill image
+# Manual rebuild trigger for the signed test image.
 
 on:
   push:
