@@ -1,11 +1,9 @@
 """Music Assistant stream push and snapshot endpoints."""
 
-from urllib.parse import urlsplit
-
 import shared_store
 from app_settings import get_setting
 from flask import jsonify, request
-from public_urls import rewrite_url
+from public_urls import normalize_artwork_url, rewrite_url
 
 
 def register_routes(bp):
@@ -26,17 +24,23 @@ def stream_error(payload):
 
 
 def pushed_image(payload, raw_url, base):
-    """Artwork rewritten like the stream, unless it is hosted with its own push."""
+    """Publish MA-served artwork on ``base``, preserving provider origins.
+
+    MA's control API URL is optional; when it is unset, an MA-served stream URL
+    or an explicit MA artwork origin supplies the known MA origin (issue #167).
+    """
     image_url = payload.get("imageUrl")
     if not image_url:
         return image_url
     if not isinstance(image_url, str):
         raise ValueError("imageUrl must be a string")
-    # Provider artwork already hosted elsewhere must retain its own host.
-    image_base = (
-        base if urlsplit(image_url).hostname == urlsplit(raw_url).hostname else ""
+    return normalize_artwork_url(
+        image_url,
+        base,
+        ma_api_url=get_setting("MA_API_URL", ""),
+        ma_artwork_origin=get_setting("MA_ARTWORK_ORIGIN", ""),
+        stream_url=raw_url,
     )
-    return rewrite_url(image_url, image_base)
 
 
 def push_url():
