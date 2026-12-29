@@ -681,6 +681,45 @@ def test_german_audiobook_dialog_model_declares_slot_prompt():
     assert prompt["variations"][0]["value"] == "Welches Hörspiel möchtest du hören?"
 
 
+def test_ambiguous_audiobook_reads_three_choices_and_keeps_session_open():
+    hi = handler_input("PlayAudiobookIntent", "Asterix und Obelix")
+    hi.request_envelope.request.locale = "de-DE"
+    hi.attributes_manager = NS(session_attributes={})
+    choices = [
+        book("Asterix und Obelix 1"),
+        book("Asterix und Obelix 2"),
+        book("Asterix und Obelix bei den Affen"),
+        book("Asterix und Obelix 4"),
+    ]
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(
+            v,
+            "prepare_music",
+            AsyncMock(side_effect=v.AudiobookAmbiguous("multiple", choices)),
+        ),
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    prompt = (
+        "Ich habe mehrere Hörspiele gefunden: Asterix und Obelix 1, "
+        "Asterix und Obelix 2, Asterix und Obelix bei den Affen. "
+        "Welches Hörspiel möchtest du hören?"
+    )
+    hi.response_builder.speak.assert_called_once_with(prompt)
+    hi.response_builder.ask.assert_called_once_with(prompt)
+    assert hi.attributes_manager.session_attributes[v.AUDIOBOOK_CHOICES_KEY] == [
+        item.name for item in choices[:3]
+    ]
+    hi.response_builder.set_should_end_session.assert_called_once_with(False)
+
+
+def test_audiobook_choice_accepts_spoken_number_and_title():
+    titles = ["Asterix und Obelix 1", "Asterix und Obelix 2", "Bei den Affen"]
+    assert v.audiobook_choice(titles, "eins") == titles[0]
+    assert v.audiobook_choice(titles, "Nummer zwei") == titles[1]
+    assert v.audiobook_choice(titles, "das bei den Affen") == titles[2]
+
+
 def test_audiobook_intent_announces_and_starts_playback():
     hi = handler_input("PlayAudiobookIntent", "Papis Pony")
     with (
