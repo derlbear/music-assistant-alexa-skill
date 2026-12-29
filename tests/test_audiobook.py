@@ -749,9 +749,7 @@ def test_dutch_model_is_excluded_from_search_query_intent():
 @run_async
 async def test_restart_uses_negotiated_server_schema(schema, expected):
     client = NS(server_info=NS(schema_version=schema), send_command=AsyncMock())
-    item = NS(
-        metadata=NS(chapters=[NS(position=4, start=30), NS(position=3, start=0)])
-    )
+    item = NS(metadata=NS(chapters=[NS(position=4, start=30), NS(position=3, start=0)]))
     with v.user_route("echo", "child"):
         await v.play_without_radio(
             client,

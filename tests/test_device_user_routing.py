@@ -172,9 +172,7 @@ def test_offline_manual_user_id_and_stale_dropdown(client, monkeypatch):
     assert 'name="raw_user_id"' in page
     assert 'value="user-a"' in page
     form = {"device_id": "echo-a", "player_id": "player-a"}
-    rejected = client.post(
-        "/devices", headers=auth, data={**form, "user_id": "user-b"}
-    )
+    rejected = client.post("/devices", headers=auth, data={**form, "user_id": "user-b"})
     assert "users-unavailable" in rejected.headers["Location"]
     assert device_mapping.get_route("echo-a") == ("player-a", "user-a")
     saved = client.post(
