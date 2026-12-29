@@ -10,10 +10,14 @@
 
 ## Releasing (skill + image + add-on chain)
 
-1. Cuts go through release-drafter: the draft auto-bumps to `vX.Y.(Z+1)`;
-   retarget and publish with:
-   `gh release edit <draft> --tag vX.Y.Z --title 'Music Assistant Alexa Skill X.Y.Z' --target main`
-   then `gh release edit <draft> --draft=false`.
+1. Cuts go through release-drafter: the draft auto-bumps to the next version.
+   Release tag format is `vYYYY.MM.PATCH` (e.g. `v2026.12.3`) and the release
+   name/title is the version without the `v` prefix (e.g. `2026.12.3`);
+   publish as latest. Retarget and publish the draft with:
+   `gh release edit <draft> --tag vYYYY.MM.PATCH --title 'YYYY.MM.PATCH' --target main --draft=false --latest`
+   Also update the `**Full Changelog**` compare link in the body to end with
+   the final tag. Use `--repo timlaing/music-assistant-alexa-skill` when the
+   local `gh` default resolves to a fork/upstream.
 2. Publishing the release triggers `docker-ghcr.yml` (`release: published`):
    image `ghcr.io/timlaing/music-assistant-skill:vX.Y.Z` (plus `X.Y.Z` and
    `latest`) is built multi-arch and cosign-signed keyless. Pushes to `main`
