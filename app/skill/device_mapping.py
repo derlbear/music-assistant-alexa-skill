@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Persistent mapping of Alexa device_id -> Music Assistant player_id.
+"""Persistent mapping of Alexa devices to Music Assistant players and users.
 
 Alexa's Custom Skill API only exposes an opaque, per-skill device_id in
 the request context - there is no way to resolve it to a friendly device
@@ -53,17 +53,37 @@ def save_mapping(mapping):
         return False
 
 
+def route_from_mapping(mapping, device_id):
+    """Read both fields from one snapshot; legacy string entries remain valid."""
+    entry = mapping.get(device_id)
+    if isinstance(entry, str):
+        return entry, None
+    if isinstance(entry, dict):
+        return entry.get("player_id"), entry.get("user_id")
+    return None, None
+
+
+def get_route(device_id):
+    return route_from_mapping(load_mapping(), device_id)
+
+
 def get_player_for_device(device_id):
-    if not device_id:
-        return None
-    return load_mapping().get(device_id)
+    return get_route(device_id)[0]
 
 
-def set_player_for_device(device_id, player_id):
+_KEEP_USER = object()
+
+
+def set_player_for_device(device_id, player_id, user_id=_KEEP_USER):
+    """Update a route atomically; omitted user preserves existing settings."""
     with _lock:
         mapping = load_mapping()
         if player_id:
-            mapping[device_id] = player_id
+            if user_id is _KEEP_USER:
+                user_id = route_from_mapping(mapping, device_id)[1]
+            mapping[device_id] = (
+                {"player_id": player_id, "user_id": user_id} if user_id else player_id
+            )
         else:
             mapping.pop(device_id, None)
         return save_mapping(mapping)

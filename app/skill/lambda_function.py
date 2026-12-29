@@ -521,13 +521,21 @@ class ResumeIntentHandler(AbstractRequestHandler):
             )
             return handler_input.response_builder.response
 
-        player_id = device_mapping.get_player_for_device(device_id)
+        player_id, user_id = device_mapping.get_route(device_id)
         if player_id and voice_music.music_assistant_configured():
-            resumed = voice_music.resume_for_alexa(
-                handler_input.response_builder, player_id
-            )
+            with voice_music.user_route(player_id, user_id):
+                resumed = voice_music.resume_for_alexa(
+                    handler_input.response_builder,
+                    player_id,
+                    supports_apl=_supports_apl(handler_input),
+                )
             if resumed is not None:
                 return resumed
+        if user_id:
+            return voice_music.say(
+                handler_input.response_builder,
+                "I could not resume the mapped user's queue.",
+            )
 
         _sync_to_ma_unless_echo(handler_input, "resume")
 

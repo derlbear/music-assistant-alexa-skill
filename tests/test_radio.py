@@ -46,6 +46,7 @@ def queue(media=None, state=PlayerState.PLAYING, metadata=None):
 
 def client_for(stations, q=None, history=()):
     return NS(
+        server_info=NS(schema_version=51),
         music=NS(
             get_library_radios=AsyncMock(return_value=stations),
             recently_played=AsyncMock(return_value=history),
@@ -257,7 +258,7 @@ def handler_input(intent, query=""):
 def test_ambiguity_is_spoken_and_does_not_launch_background_thread():
     hi = handler_input("StartStationIntent", "BBC")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v, "prepare_radio", side_effect=ValueError("Which station? BBC 1 & BBC 2.")
         ),
@@ -274,7 +275,7 @@ def test_ambiguity_is_spoken_and_does_not_launch_background_thread():
 def test_named_radio_acknowledges_escaped_station_and_starts_worker():
     hi = handler_input("StartStationIntent", "Rock")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v, "prepare_radio", return_value=(station("Rock & Roll"), "queue", None)
         ),
@@ -332,7 +333,7 @@ def test_station_playback_waits_for_announcement_in_background(intent):
         events.append(("play", args))
 
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v, "prepare_radio", return_value=(station("Rock"), "queue", "current")
         ),
@@ -426,7 +427,7 @@ def test_music_resolves_before_starting_worker(intent):
         return {"media": "chosen", "announcement": "Playing Music."}
 
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "prepare_music", side_effect=prepare),
         patch.object(v.threading, "Thread") as thread,
     ):
@@ -438,7 +439,7 @@ def test_music_resolves_before_starting_worker(intent):
 def test_similar_songs_preserves_current_track_without_music_preparation():
     hi = handler_input("PlaySimilarIntent")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "prepare_music") as prepare,
         patch.object(v.threading, "Thread"),
     ):
@@ -458,7 +459,7 @@ def test_similar_songs_preserves_current_track_without_music_preparation():
 def test_selection_failure_is_spoken_without_starting_worker(error, spoken):
     hi = handler_input("PlaySongIntent", "Song")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "prepare_music", side_effect=error),
         patch.object(v.threading, "Thread") as thread,
     ):
@@ -573,7 +574,7 @@ def test_success_announces_without_explicit_stop_directive(intent):
     hi = handler_input(intent, "Music")
     hi.response_builder = ResponseFactory()
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "prepare_radio", return_value=(station("Jazz"), "queue", None)),
         patch.object(
             v,
@@ -602,7 +603,7 @@ def test_failed_search_speaks_without_stop_directive(intent):
     hi = handler_input(intent, "Missing")
     hi.response_builder = ResponseFactory()
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v, "prepare_radio", side_effect=ValueError("Not found.")),
         patch.object(v, "prepare_music", side_effect=ValueError("Not found.")),
         patch.object(v.threading, "Thread") as thread,
@@ -617,7 +618,7 @@ def test_failed_search_speaks_without_stop_directive(intent):
 def test_similar_request_never_stops_audio_in_response():
     hi = handler_input("PlaySimilarIntent")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(v.threading, "Thread"),
     ):
         v.VoiceMusicHandler().handle(hi)
@@ -635,7 +636,7 @@ def test_music_worker_waits_for_original_response_before_ma_play_request():
         events.append(("play", selection))
 
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v,
             "prepare_music",

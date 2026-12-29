@@ -20,7 +20,11 @@ devices_bp = Blueprint("devices_bp", __name__)
 # Query-param codes the POST handler can redirect with, rendered as a note.
 # Only known codes are ever displayed (the query value itself is not echoed).
 _SAVE_ERRORS = {
-    "unknown-player": "That is not one of Music Assistant's players, so the mapping was left unchanged."
+    "unknown-player": "That is not one of Music Assistant's players, so the mapping was left unchanged.",
+    "unknown-user": "The selected Music Assistant user is unavailable. The mapping was left unchanged.",
+    "users-unavailable": "Could not verify the selected Music Assistant user. The mapping was left unchanged.",
+    "save-failed": "The mapping could not be saved.",
+    "user-without-player": "Choose a Music Assistant player before assigning a user.",
 }
 
 
@@ -131,6 +135,7 @@ def devices_page():
     mapping = device_mapping.load_mapping()
     seen = _seen_devices()
     players = ma_control.list_ma_players()
+    users = ma_control.list_ma_users()
     player_names = {
         player["player_id"]: player["name"] or player["player_id"]
         for player in players or []
@@ -148,7 +153,14 @@ def devices_page():
     devices = []
     for device_id in all_device_ids:
         info = seen.get(device_id, {})
-        saved_player = mapping.get(device_id, "")
+        saved_player, saved_user = device_mapping.route_from_mapping(mapping, device_id)
+        saved_player = saved_player or ""
+        user_options = _player_options(
+            saved_user,
+            [{"player_id": user["user_id"], "name": user["name"]} for user in users]
+            if users is not None
+            else None,
+        )
         devices.append(
             {
                 "device_id": device_id,
@@ -160,6 +172,8 @@ def devices_page():
                 or (saved_player if saved_player and players is not None else ""),
                 "options": _player_options(saved_player, players),
                 "mapped": bool(saved_player),
+                "user_id": saved_user or "",
+                "user_options": user_options,
             }
         )
 
@@ -203,5 +217,35 @@ def devices_save():
         known = {player["player_id"] for player in players or []}
         if player_id and known and player_id not in known:
             return redirect(url_for("devices_bp.devices_page", error="unknown-player"))
-        device_mapping.set_player_for_device(device_id, player_id or None)
+        # A manual ID is explicit: a stale dropdown submission is not silently
+        # accepted if the user list has gone offline since the page was loaded.
+        manual = "raw_user_id" in request.form and "user_id" not in request.form
+        if "user_id" in request.form or manual:
+            field = "raw_user_id" if manual else "user_id"
+            user_id = (request.form.get(field) or "").strip()
+            if user_id and not player_id:
+                return redirect(
+                    url_for("devices_bp.devices_page", error="user-without-player")
+                )
+            if user_id:
+                users = ma_control.list_ma_users()
+                if users is None and not manual:
+                    return redirect(
+                        url_for("devices_bp.devices_page", error="users-unavailable")
+                    )
+                # Manual IDs submitted offline are validated before any voice
+                # command runs (enabled user and player permissions).
+                if users is not None and user_id not in {
+                    user["user_id"] for user in users
+                }:
+                    return redirect(
+                        url_for("devices_bp.devices_page", error="unknown-user")
+                    )
+            success = device_mapping.set_player_for_device(
+                device_id, player_id or None, user_id or None
+            )
+        else:
+            success = device_mapping.set_player_for_device(device_id, player_id or None)
+        if not success:
+            return redirect(url_for("devices_bp.devices_page", error="save-failed"))
     return redirect(url_for("devices_bp.devices_page"))

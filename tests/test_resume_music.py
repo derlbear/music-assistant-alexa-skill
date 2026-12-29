@@ -68,7 +68,7 @@ def test_resume_names_the_song_and_starts_in_the_background():
     hi = handler_input("ResumeMusicIntent")
     resume = AsyncMock()
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v, "prepare_resume", AsyncMock(return_value=("echo-queue", song()))
         ),
@@ -89,7 +89,7 @@ def test_resume_names_the_song_and_starts_in_the_background():
 def test_nothing_to_resume_is_spoken_without_starting_anything():
     hi = handler_input("ResumeMusicIntent")
     with (
-        patch.object(v.device_mapping, "get_player_for_device", return_value="echo"),
+        patch.object(v.device_mapping, "get_route", return_value=("echo", None)),
         patch.object(
             v,
             "prepare_resume",

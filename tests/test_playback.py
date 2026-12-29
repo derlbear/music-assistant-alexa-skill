@@ -347,6 +347,7 @@ def test_ma_client_command_interface(monkeypatch, command, method):
     client.players = SimpleNamespace(
         **{name: AsyncMock() for name in ("next_track", "pause", "stop", "play")}
     )
+    client.player_queues.get_active_queue = AsyncMock(return_value=None)
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=client)
     context.__aexit__ = AsyncMock(return_value=False)

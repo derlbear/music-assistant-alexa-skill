@@ -208,6 +208,23 @@ Every locale’s voice model uses the invocation name **music assistant** — th
 | Alexa, ask Music Assistant to start BBC Radio 6 Music                      | Start a station saved in the Music Assistant radio library                |
 | Alexa, ask Music Assistant to change to next / previous station            | Move through saved stations alphabetically, only while radio is playing   |
 
+### German audiobook dialogue
+
+The German (`de-DE`) model supports both a direct request and a two-turn dialogue. For example:
+
+- `Alexa, sage Music Assistant, spiele das Hörspiel Bibi und Tina Folge 23.`
+- `Alexa, sage Music Assistant, spiele das Hörspiel.` Alexa asks `Welches Hörspiel möchtest du hören?`; reply with a title or a series and episode number. The skill searches the mapped user's audiobook catalogue without requiring a previously saved playlist or favorite.
+
+To make this easier to say, create an Alexa routine:
+
+1. Set the voice trigger to `Hörspiel Kiste`.
+2. Add a custom action with the text `Sage Music Assistant, spiele das Hörspiel` (without the wake word).
+3. Select the Echo you speak to as the execution device, if available in your Alexa app. This allows one routine to use the requesting device's existing player and user mapping.
+
+After updating the skill software, redeploy the existing personal skill using Setup → Review & deploy so Amazon builds the updated German interaction model. Keep the invocation name `music assistant` because Music Assistant's Alexa provider still uses it for playback. The routine is only a friendly voice trigger, not a second skill.
+
+Audiobook voice requests select the beginning (schema 102 or newer) or the first chapter (older servers); use resume to continue the existing queue. Older servers need chapter metadata for chapter selection, so chapterless books may require a newer server for an explicit restart. The dialogue and routine have been verified on a real German Echo. Actual start latency can vary: the skill announces the selection, then Music Assistant provides a stream and Alexa starts playback. Use the Invocations page (`/invocations`) to distinguish search and playback delays. Per-device profile and history attribution must be verified with your own music provider.
+
 ## Basic Troubleshooting
 
 ### Status Page
@@ -221,6 +238,16 @@ Returns local API health and the saved personal-skill deployment result, includi
 `/devices`
 
 Alexa's Custom Skill API only exposes an opaque, per-skill device id in each request — there is no way to resolve it to a friendly device name or to a Music Assistant player. This page lets you pair each Echo's device id with the corresponding MA `player_id` so voice controls can be routed to the right player. To pair a new device: trigger any voice command from it (e.g. "next"), reload this page (it lists every device id seen in the current session), then enter the matching MA player_id.
+
+Optionally select a **Music Assistant user** on the same device mapping.
+The bridge token must have permission to list and impersonate MA users
+(API schema 35 or newer). Search, audiobook and playlist selection, favorite
+playback and new queue items then use that user's context. Unassigned devices
+retain the bridge account. Existing assignments are retained when the user
+list is unavailable if no new user ID is submitted. The devices page offers a raw user-ID input during outages; the user and player permissions are checked before any scoped voice operation. A user assignment requires a player. An unavailable or disabled mapped user is not replaced
+with the bridge user. For mapped users, recommendations use their filtered
+library; adding/removing favorites or library items via voice is unavailable
+with the current client API.
 
 Next, Previous and StartOver route to the mapped MA player. Pause, Stop and Resume retain Alexa-side playback control and also synchronize the mapped MA player when MA control credentials are configured. One-shot echo suppression prevents commands spoken back by the MA `alexa` player provider through `alexapy` from being sent to MA again. Basic playback does not require MA control credentials. Persist `DEVICE_MAPPING_PATH` for standalone deployments; the maintained add-on uses `/data/device_players.json`.
 
