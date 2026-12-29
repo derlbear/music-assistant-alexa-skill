@@ -58,10 +58,12 @@ def test_add_apl_start_paused_disables_autoplay():
         "items"
     ][1]["items"][0]
     assert video["autoplay"] is False
-    transport = directive.document["layouts"]["AudioPlayer"]["item"][0]["items"][2][
+    containers = directive.document["layouts"]["AudioPlayer"]["item"][0]["items"][2][
         "items"
-    ][1]["items"][1]["items"][0]["item"][1]
-    assert transport["autoplay"] is False
+    ][1]["items"]
+    assert containers[1]["items"][0]["item"][1]["autoplay"] is False
+    assert containers[1]["items"][0]["item"][2]["autoplay"] is False
+    assert containers[3]["items"][1]["autoplay"] is False
 
 
 def test_add_apl_survives_unexpected_template_shape(monkeypatch):

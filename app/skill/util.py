@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import math
 import threading
 from urllib.parse import urlsplit, urlunsplit
 
@@ -358,12 +359,57 @@ def stop(text, response_builder):
     return response_builder.response
 
 
-def pause(text, response_builder, supports_apl=False, session_new=False):
+def _playback_identity(url):
+    """Normalized stream path plus query, so changed tokens mean a new playback."""
+    import shared_store
+
+    return (shared_store.stream_key(url), urlsplit(url or "").query)
+
+
+def _paused_offset_ms(player_id):
+    """Return the track-relative paused position for the current stream."""
+    import shared_store
+
+    report = shared_store.get_report(player_id) if player_id else None
+    if not report or report.get("activity") != "PAUSED":
+        return None
+    info = data.get_info()
+    track_offset = report.get("trackOffsetMs")
+    has_track_offset = (
+        bool(info.get("queueItemId"))
+        and isinstance(track_offset, (int, float))
+        and not isinstance(track_offset, bool)
+        and report.get("queueItemId") == info.get("queueItemId")
+    )
+    offset = track_offset if has_track_offset else report.get("offsetMs")
+    if isinstance(offset, bool) or not isinstance(offset, (int, float)):
+        return None
+    if not math.isfinite(offset) or offset < 0:
+        return None
+    current = info.get("audioSources") or ""
+    if not current or _playback_identity(current) != _playback_identity(
+        report.get("streamUrl")
+    ):
+        return None
+    # Raw stream offsets are only track-relative when the stream is not a
+    # continuing /flow/ whose ExoPlayer position accumulates across tracks.
+    if not has_track_offset and "/flow/" in urlsplit(current).path.lower():
+        return None
+    return int(offset)
+
+
+def pause(
+    text, response_builder, supports_apl=False, session_new=False, player_id=None
+):
     if supports_apl and apl_enabled():
         try:
             if session_new:
                 try:
-                    add_apl(response_builder, start_paused=True)
+                    add_apl(
+                        response_builder,
+                        start_paused=True,
+                        paused_offset_ms=_paused_offset_ms(player_id),
+                    )
                 except Exception:
                     logging.exception("Failed to re-render APL on session new")
                 response_builder.set_should_end_session(False)
@@ -395,11 +441,77 @@ def clear(response_builder):
     return response_builder.response
 
 
+def _apl_timing_commands(info):
+    """Commands that refresh the slider from MA's track timing, without resetting its clock.
+
+    The APL document re-anchors its local progress clock in onTimeUpdate when
+    timingStamp changes (a new MA push), so unchanged refreshes leave progress alone.
+    videoTotalValue is derived in the document from durationMs, liveStream and the
+    media-reported total so refreshes never clear a bounded fallback duration.
+    """
+    if "durationMs" not in info and "elapsedMs" not in info:
+        return []
+    duration = info.get("durationMs") or 0
+    elapsed = info.get("elapsedMs") or 0
+    live_stream = bool(info.get("liveStream"))
+    return [
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "durationMs",
+            "value": duration,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "incomingElapsedMs",
+            # Staged for component-side acceptance against the live paused state.
+            "value": elapsed,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "timingAgeMs",
+            "value": info.get("timingAgeMs") or 0,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "incomingTimingStamp",
+            "value": info.get("timingStamp") or 0,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "incomingQueueItemId",
+            "value": info.get("queueItemId") or "",
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "liveStream",
+            "value": live_stream,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "audioControlType",
+            "value": "none" if live_stream else info.get("audioControlType") or "skip",
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "sliderType",
+            "value": data._slider_type(live_stream, duration),
+        },
+    ]
+
+
 def update_apl_metadata(response_builder):
     """Update the APL document with the latest metadata without interrupting playback.
 
-    This function sends ExecuteCommands directives to update only the text and image
-    components, avoiding a full document re-render that would restart audio playback.
+    This function sends ExecuteCommands directives to update only the text, image and
+    timing components, avoiding a full document re-render that would restart audio playback.
     This is called in response to UserEvent requests from the APL document.
     """
     if not apl_enabled():
@@ -470,6 +582,8 @@ def update_apl_metadata(response_builder):
                 },
             ]
         )
+
+        commands.extend(_apl_timing_commands(info))
 
         # Send ExecuteCommands directive if we have any commands
         if commands:
