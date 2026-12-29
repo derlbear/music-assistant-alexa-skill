@@ -606,7 +606,6 @@ async def find_music(client, query, kind):
     )
 
 
-
 # The German music dialogue is deliberately distinct from PlayAudio (the MA
 # provider's internal start command) and the existing audiobook dialogue.
 FREE_MUSIC_INTENT = "PlayMusicDialogIntent"
@@ -690,7 +689,10 @@ async def find_free_music(client, query, kind):
         else ("track", "artist", "album", "playlist")
     )
     results = await client.music.search(
-        query, media_types=[MediaType(value) for value in kinds], limit=25, **user_args()
+        query,
+        media_types=[MediaType(value) for value in kinds],
+        limit=25,
+        **user_args(),
     )
     result_fields = {
         "track": "tracks",
@@ -709,8 +711,8 @@ async def find_free_music(client, query, kind):
         if relevant:
             return min(
                 relevant,
-                key=lambda match: not normalized(match[1].name).startswith(
-                    normalized(query)
+                key=lambda match: (
+                    not normalized(match[1].name).startswith(normalized(query))
                 ),
             )
         raise ValueError("Keine passende Genre-Playlist gefunden.")
@@ -1720,11 +1722,11 @@ class VoiceMusicHandler(AbstractRequestHandler):
         player, user_id = device_mapping.get_route(device_id)
         response = handler_input.response_builder
         if not player:
-            german_dialog = (
-                name in {"PlayAudiobookIntent", FREE_MUSIC_INTENT}
-                and is_german(
-                    getattr(handler_input.request_envelope.request, "locale", None)
-                )
+            german_dialog = name in {
+                "PlayAudiobookIntent",
+                FREE_MUSIC_INTENT,
+            } and is_german(
+                getattr(handler_input.request_envelope.request, "locale", None)
             )
             if german_dialog:
                 return say(

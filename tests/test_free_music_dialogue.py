@@ -162,7 +162,9 @@ def test_music_dialog_answer_uses_current_echo_mapping(user):
         return {"announcement": "Ich spiele die Playlist Pop Hits."}
 
     with (
-        patch.object(v.device_mapping, "get_route", return_value=("echo-" + user, user)),
+        patch.object(
+            v.device_mapping, "get_route", return_value=("echo-" + user, user)
+        ),
         patch.object(v, "prepare_music", side_effect=prepare),
         patch.object(v.threading, "Thread") as thread,
     ):
