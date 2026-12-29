@@ -45,7 +45,8 @@ COPY app/requirements.lock.txt /app/requirements.lock.txt
 # ask_sdk_webservice_support/verifier.py (timezone-aware certificate
 # validation) and certvalidator/registry.py (skip trust roots whose subject
 # cannot be hashed by asn1crypto >= 1.5.1 instead of aborting every request).
-# ASK CLI is not required at runtime; skill deployment uses separate CI tooling.\nRUN     python3.14 -m venv venv && \
+# ASK CLI is not required at runtime; skill deployment uses separate CI tooling.
+RUN     python3.14 -m venv venv && \
     . venv/bin/activate && \
     pip install --upgrade --only-binary :all: pip==26.2.1 && \
     pip install --require-hashes --only-binary :all: -r requirements.lock.txt && \
