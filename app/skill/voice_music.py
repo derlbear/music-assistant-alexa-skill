@@ -668,7 +668,8 @@ def ask_audiobook_choice(response, titles):
     prompt = audiobook_choice_prompt(titles)
     response.speak(prompt)
     response.ask(prompt)
-    # Keep the follow-up in the audiobook query slot so Alexa routes the answer back here.\n        response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
+    # Keep the follow-up in the audiobook query slot so Alexa routes the answer back here.
+    response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
     return response.set_should_end_session(False).response
 
 
