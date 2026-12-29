@@ -32,9 +32,7 @@
             {
               "name": "query",
               "type": "AMAZON.SearchQuery",
-              "samples": [
-                "{query}"
-              ]
+              "samples": ["{query}"]
             }
           ],
           "samples": [
