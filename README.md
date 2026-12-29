@@ -223,7 +223,7 @@ To make this easier to say, create an Alexa routine:
 
 After updating the skill software, redeploy the existing personal skill using Setup → Review & deploy so Amazon builds the updated German interaction model. Keep the invocation name `music assistant` because Music Assistant's Alexa provider still uses it for playback. The routine is only a friendly voice trigger, not a second skill.
 
-Audiobook voice requests start from the beginning; use resume to continue the existing queue. The dialogue and routine have been verified on a real German Echo. Actual start latency can vary: the skill announces the selection, then Music Assistant provides a stream and Alexa starts playback. Use the Invocations page (`/invocations`) to distinguish search and playback delays. Per-device profile and history attribution must be verified with your own music provider.
+Audiobook voice requests select the beginning (schema 102 or newer) or the first chapter (older servers); use resume to continue the existing queue. Older servers need chapter metadata for chapter selection, so chapterless books may require a newer server for an explicit restart. The dialogue and routine have been verified on a real German Echo. Actual start latency can vary: the skill announces the selection, then Music Assistant provides a stream and Alexa starts playback. Use the Invocations page (`/invocations`) to distinguish search and playback delays. Per-device profile and history attribution must be verified with your own music provider.
 
 ## Basic Troubleshooting
 
@@ -244,7 +244,7 @@ The bridge token must have permission to list and impersonate MA users
 (API schema 35 or newer). Search, audiobook and playlist selection, favorite
 playback and new queue items then use that user's context. Unassigned devices
 retain the bridge account. Existing assignments are retained when the user
-list is unavailable. An unavailable or disabled mapped user is not replaced
+list is unavailable if no new user ID is submitted. The devices page offers a raw user-ID input during outages; the user and player permissions are checked before any scoped voice operation. A user assignment requires a player. An unavailable or disabled mapped user is not replaced
 with the bridge user. For mapped users, recommendations use their filtered
 library; adding/removing favorites or library items via voice is unavailable
 with the current client API.

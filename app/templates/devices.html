@@ -47,8 +47,8 @@
         </select>
         <small>Search and playback use this user's Music Assistant profile.</small>
         {% else %}
-        <small>Music Assistant's user list is unavailable. Existing user mapping is retained.</small>
-        {% if device.user_id %}<p>{{ device.user_id }}</p>{% endif %}
+        <input type="text" name="raw_user_id" value="{{ device.user_id }}" placeholder="MA user_id" />
+        <small>Music Assistant's user list is unavailable. Enter the raw user ID or leave blank for the bridge account. Voice requests verify the user and player permissions before use.</small>
         {% endif %}
       </label>
       <div class="ma-actions"><button class="ma-button ma-primary" type="submit">Save mapping</button></div>

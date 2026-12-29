@@ -46,6 +46,7 @@ def queue(media=None, state=PlayerState.PLAYING, metadata=None):
 
 def client_for(stations, q=None, history=()):
     return NS(
+        server_info=NS(schema_version=51),
         music=NS(
             get_library_radios=AsyncMock(return_value=stations),
             recently_played=AsyncMock(return_value=history),

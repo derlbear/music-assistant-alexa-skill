@@ -148,3 +148,126 @@ def test_disabled_user_never_reaches_search(monkeypatch):
 
     asyncio.run(attempt())
     assert v.user_args() == {}
+
+
+def test_user_without_player_is_rejected(client, monkeypatch):
+    auth = {"Authorization": "Basic dGVzdC11c2VyOnRlc3QtcGFzc3dvcmQ="}
+    device_mapping.set_player_for_device("echo-a", "player-a", "user-a")
+    monkeypatch.setattr(ma_control, "list_ma_players", lambda: [])
+    result = client.post(
+        "/devices",
+        headers=auth,
+        data={"device_id": "echo-a", "player_id": "", "user_id": "user-b"},
+    )
+    assert "user-without-player" in result.headers["Location"]
+    assert device_mapping.get_route("echo-a") == ("player-a", "user-a")
+
+
+def test_offline_manual_user_id_and_stale_dropdown(client, monkeypatch):
+    auth = {"Authorization": "Basic dGVzdC11c2VyOnRlc3QtcGFzc3dvcmQ="}
+    device_mapping.set_player_for_device("echo-a", "player-a", "user-a")
+    monkeypatch.setattr(ma_control, "list_ma_players", lambda: [])
+    monkeypatch.setattr(ma_control, "list_ma_users", lambda: None)
+    page = client.get("/devices", headers=auth).get_data(as_text=True)
+    assert 'name="raw_user_id"' in page
+    assert 'value="user-a"' in page
+    form = {"device_id": "echo-a", "player_id": "player-a"}
+    rejected = client.post(
+        "/devices", headers=auth, data={**form, "user_id": "user-b"}
+    )
+    assert "users-unavailable" in rejected.headers["Location"]
+    assert device_mapping.get_route("echo-a") == ("player-a", "user-a")
+    saved = client.post(
+        "/devices", headers=auth, data={**form, "raw_user_id": "user-b"}
+    )
+    assert saved.headers["Location"].endswith("/devices")
+    assert device_mapping.get_route("echo-a") == ("player-a", "user-b")
+
+    # A raw field cannot bypass the list when it becomes available again.
+    monkeypatch.setattr(
+        ma_control,
+        "list_ma_users",
+        lambda: [{"user_id": "user-b", "name": "User B"}],
+    )
+    rejected = client.post(
+        "/devices", headers=auth, data={**form, "raw_user_id": "unknown"}
+    )
+    assert "unknown-user" in rejected.headers["Location"]
+    assert device_mapping.get_route("echo-a") == ("player-a", "user-b")
+
+
+def test_failed_device_save_reports_error(client, monkeypatch):
+    auth = {"Authorization": "Basic dGVzdC11c2VyOnRlc3QtcGFzc3dvcmQ="}
+    device_mapping.set_player_for_device("echo-a", "player-a", "user-a")
+    monkeypatch.setattr(ma_control, "list_ma_players", lambda: [])
+    monkeypatch.setattr(device_mapping, "save_mapping", lambda _mapping: False)
+    result = client.post(
+        "/devices", headers=auth, data={"device_id": "echo-a", "player_id": "new"}
+    )
+    assert "save-failed" in result.headers["Location"]
+    assert device_mapping.get_route("echo-a") == ("player-a", "user-a")
+
+
+def test_concurrent_mapping_updates_keep_both_fields_and_other_devices():
+    def write(index):
+        for repeat in range(3):
+            assert device_mapping.set_player_for_device(
+                f"echo-{index}", f"player-{index}-{repeat}", f"user-{index}-{repeat}"
+            )
+            assert device_mapping.get_route(f"echo-{index}") == (
+                f"player-{index}-{repeat}",
+                f"user-{index}-{repeat}",
+            )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(16)))
+    assert len(device_mapping.load_mapping()) == 16
+    for index in range(16):
+        assert device_mapping.get_route(f"echo-{index}") == (
+            f"player-{index}-2",
+            f"user-{index}-2",
+        )
+
+
+@pytest.mark.parametrize("collection", ["favorites", "library"])
+@pytest.mark.parametrize("add", [True, False])
+def test_mapped_user_cannot_mutate_shared_collection(monkeypatch, collection, add):
+    def forbidden():
+        pytest.fail("A shared-account mutation must not open a client")
+
+    monkeypatch.setattr(v, "connection", forbidden)
+    with v.user_route("echo", "child"):
+        with pytest.raises(ValueError, match="Please manage favorites"):
+            asyncio.run(v.plan_song_change("echo", collection, add))
+
+
+def test_mapped_user_cannot_access_another_player(monkeypatch):
+    monkeypatch.setattr(v, "get_env_secret", lambda _name: "configured")
+    fake = NS(
+        server_info=NS(schema_version=35),
+        auth=NS(
+            get_user=AsyncMock(
+                return_value=NS(
+                    user_id="child", enabled=True, player_filter=["child-player"]
+                )
+            )
+        ),
+    )
+
+    class Manager:
+        async def __aenter__(self):
+            return fake
+
+        async def __aexit__(self, *exc):
+            return None
+
+    monkeypatch.setattr(v.aiohttp, "ClientSession", Manager)
+    monkeypatch.setattr(v, "MusicAssistantClient", lambda *args, **kwargs: Manager())
+
+    async def attempt():
+        with v.user_route("other-player", "child"):
+            with pytest.raises(ValueError, match="cannot access this player"):
+                async with v.connection():
+                    pytest.fail("Disallowed player reached Music Assistant commands")
+
+    asyncio.run(attempt())

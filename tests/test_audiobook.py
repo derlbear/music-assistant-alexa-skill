@@ -38,6 +38,7 @@ def book(name, uri=None, available=True, authors=("Autor",)):
 
 def client_with_books(library=(), catalogue=()):
     return NS(
+        server_info=NS(schema_version=51),
         music=NS(
             get_library_audiobooks=AsyncMock(return_value=list(library)),
             search=AsyncMock(return_value=NS(audiobooks=list(catalogue))),
@@ -375,7 +376,7 @@ async def test_full_catalogue_search_deduplicates_and_excludes_unavailable(monke
         option=QueueOption.REPLACE,
         radio_mode=False,
         shuffle=False,
-        start_position=0,
+        start_item="1",
     )
 
 
@@ -731,3 +732,64 @@ def test_dutch_model_is_excluded_from_search_query_intent():
     assert {path.stem for path in MODELS.glob("*.json")} - {
         locale for locale, _ in SEARCH_QUERY_LOCALES
     } == {"nl-NL"}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (35, {"start_item": "3"}),
+        (51, {"start_item": "3", "shuffle": False}),
+        (101, {"start_item": "3", "shuffle": False}),
+        (
+            102,
+            {"start_position": 0, "shuffle": False, "require_schema": 102},
+        ),
+    ],
+)
+@run_async
+async def test_restart_uses_negotiated_server_schema(schema, expected):
+    client = NS(server_info=NS(schema_version=schema), send_command=AsyncMock())
+    item = NS(
+        metadata=NS(chapters=[NS(position=4, start=30), NS(position=3, start=0)])
+    )
+    with v.user_route("echo", "child"):
+        await v.play_without_radio(
+            client,
+            "echo",
+            "deezer://audiobook/11",
+            QueueOption.REPLACE,
+            start_from_beginning=True,
+            first_chapter=v.first_audiobook_chapter(item),
+        )
+    client.send_command.assert_awaited_once_with(
+        "player_queues/play_media",
+        queue_id="echo",
+        media="deezer://audiobook/11",
+        option=QueueOption.REPLACE,
+        radio_mode=False,
+        user="child",
+        **expected,
+    )
+
+
+@run_async
+async def test_legacy_start_item_matches_the_real_pinned_client():
+    from inspect import signature
+    from music_assistant_client.player_queues import PlayerQueues
+
+    # A strict client signature check prevents another mocked unsupported
+    # play_media field slipping into the legacy branch.
+    params = signature(PlayerQueues.play_media).parameters
+    assert "start_item" in params
+    assert "start_position" not in params
+    client = NS(server_info=NS(schema_version=35), send_command=AsyncMock())
+    await v.play_without_radio(
+        client,
+        "echo",
+        "deezer://audiobook/11",
+        QueueOption.REPLACE,
+        start_from_beginning=True,
+    )
+    args = client.send_command.await_args.kwargs
+    signature(PlayerQueues.play_media).bind(None, **args)
+    assert args["start_item"] == "1"

@@ -22,6 +22,7 @@ def media(name, kind, artist="Artist", available=True, suffix="chosen"):
 @pytest.fixture
 def playback_client(monkeypatch):
     client = NS(
+        server_info=NS(schema_version=51),
         music=NS(
             search=AsyncMock(),
             get_library_playlists=AsyncMock(),
