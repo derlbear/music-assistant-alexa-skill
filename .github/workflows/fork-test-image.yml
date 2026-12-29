@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/fork-test-image.yml"
       - "app/**"
+      - "tests/**" # Keep published test-image revisions aligned with their regression tests.
   workflow_dispatch:
 
 permissions:
