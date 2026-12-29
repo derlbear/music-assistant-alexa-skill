@@ -149,3 +149,33 @@ def test_built_in_utterances_are_unique_per_model():
                     f"{locale}: {utterance!r} in {seen[utterance]} and {intent['intent']}"
                 )
                 seen[utterance] = intent["intent"]
+
+
+def test_english_locales_share_the_full_voice_search_intent_set():
+    # Issues #96 / #182: en-GB (and other en-* locales) must not regress to
+    # the legacy PlayAudio-only intent set while en-US keeps voice search.
+    us_intents = {intent["name"] for intent in _model("en-US")["intents"]}
+    assert {
+        "PlaySongIntent",
+        "PlayAlbumIntent",
+        "PlayArtistIntent",
+        "PlayPlaylistIntent",
+        "AMAZON.NextIntent",
+        "AMAZON.PreviousIntent",
+    } <= us_intents
+    for locale in sorted(path.stem for path in MODELS.glob("en-*.json")):
+        intents = {intent["name"] for intent in _model(locale)["intents"]}
+        assert intents >= us_intents, locale
+
+
+def test_restored_english_locales_keep_basic_radio_start_aliases():
+    # These locales previously routed "start my radio" to PlayAudio, which
+    # plays a reachable stored stream even without a mapped MA player (#183).
+    aliases = {"start my radio", "start my radio please"}
+    for locale in ("en-AU", "en-CA", "en-GB", "en-IN"):
+        intents = {
+            intent["name"]: set(intent.get("samples", []))
+            for intent in _model(locale)["intents"]
+        }
+        assert aliases <= intents["PlayAudio"], locale
+        assert not (aliases & intents["StartRadioIntent"]), locale
