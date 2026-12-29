@@ -315,8 +315,8 @@ def choose_playlist(items, query):
 
 def title_and_artist(query):
     # SearchQuery cannot share an Alexa sample with another slot. Keep the
-    # unrestricted query and interpret its final "by artist" qualifier here.
-    matches = list(re.finditer(r"\s+by\s+", query, re.IGNORECASE))
+    # unrestricted query and interpret its final "by/von artist" qualifier here.
+    matches = list(re.finditer(r"\s+(?:by|von)\s+", query, re.IGNORECASE))
     if matches:
         match = matches[-1]
         title, artist = query[: match.start()].strip(), query[match.end() :].strip()
@@ -606,6 +606,142 @@ async def find_music(client, query, kind):
     )
 
 
+
+# The German music dialogue is deliberately distinct from PlayAudio (the MA
+# provider's internal start command) and the existing audiobook dialogue.
+FREE_MUSIC_INTENT = "PlayMusicDialogIntent"
+GENRE_ALIASES = {
+    "pop": "pop",
+    "popmusik": "pop",
+    "rock": "rock",
+    "rockmusik": "rock",
+    "hiphop": "hip hop",
+    "rap": "rap",
+    "jazz": "jazz",
+    "jazzmusik": "jazz",
+    "schlager": "schlager",
+    "klassik": "klassik",
+    "klassischemusik": "klassik",
+    "dance": "dance",
+    "elektro": "electro",
+    "techno": "techno",
+    "metal": "metal",
+    "kindermusik": "kindermusik",
+}
+
+
+def free_music_request(query):
+    """Recognize optional qualifiers while leaving ordinary song titles intact."""
+    query = query.strip()
+    key = normalized(query)
+    if key in {"meinelieblingslieder", "meinefavoriten", "lieblingsmusik"}:
+        return "favorites", ""
+    if key in GENRE_ALIASES:
+        return "genre", GENRE_ALIASES[key]
+    prefixes = (
+        ("meine playlist ", "saved_playlist"),
+        ("meine wiedergabeliste ", "saved_playlist"),
+        ("playlist ", "playlist"),
+        ("wiedergabeliste ", "playlist"),
+        ("genre ", "genre"),
+        ("musik von ", "artist"),
+        ("lieder von ", "artist"),
+        ("interpret ", "artist"),
+        ("künstler ", "artist"),
+        ("album ", "album"),
+        ("lied ", "track"),
+        ("song ", "track"),
+    )
+    for prefix, kind in prefixes:
+        if query.casefold().startswith(prefix):
+            return kind, query[len(prefix) :].strip()
+    if re.search(r"\s+von\s+", query, re.I):
+        return "track", query
+    return "free", query
+
+
+def genre_matches(name, genre):
+    words = re.findall(r"[^\W_]+", name.casefold())
+    key = normalized(genre)
+    return any(
+        normalized(" ".join(words[index : index + size])) in {key, key + "musik"}
+        for index in range(len(words))
+        for size in (1, 2)
+    )
+
+
+async def find_free_music(client, query, kind):
+    """Use one user-scoped catalogue search; don't confuse a genre with a song."""
+    if not query.strip():
+        raise ValueError("Keine Musiksuche angegeben.")
+    if kind == "saved_playlist":
+        items = await client.music.get_library_playlists(
+            search=query, limit=25, **user_args()
+        )
+        return "playlist", choose_playlist(
+            [item for item in items if getattr(item, "available", True)], query
+        )
+    if kind in {"track", "album", "artist"}:
+        return kind, await find_music(client, query, kind)
+
+    kinds = (
+        ("playlist",)
+        if kind in {"playlist", "genre"}
+        else ("track", "artist", "album", "playlist")
+    )
+    results = await client.music.search(
+        query, media_types=[MediaType(value) for value in kinds], limit=25, **user_args()
+    )
+    result_fields = {
+        "track": "tracks",
+        "artist": "artists",
+        "album": "albums",
+        "playlist": "playlists",
+    }
+    matches = [
+        (value, item)
+        for value in kinds
+        for item in getattr(results, result_fields[value], [])
+        if getattr(item, "available", True)
+    ]
+    if kind == "genre":
+        relevant = [match for match in matches if genre_matches(match[1].name, query)]
+        if relevant:
+            return min(
+                relevant,
+                key=lambda match: not normalized(match[1].name).startswith(
+                    normalized(query)
+                ),
+            )
+        raise ValueError("Keine passende Genre-Playlist gefunden.")
+
+    key = normalized(query)
+    exact = [
+        (value, item)
+        for value, item in matches
+        if normalized(item.name) == key
+        or (value == "track" and normalized(base_title(item.name)) == key)
+    ]
+    # Duplicate releases/providers of the same recording are not different
+    # interpretations. Different artists or media types are.
+    identities = {
+        (
+            value,
+            normalized(base_title(item.name)),
+            normalized(artist_names(item)),
+        )
+        for value, item in exact
+    }
+    if len(identities) == 1:
+        # Prefer the literal title over a remastered/remixed suffix.
+        return min(exact, key=lambda match: normalized(match[1].name) != key)
+    if exact:
+        raise ValueError("Mehrere passende Musiktitel gefunden.")
+    if kind == "playlist":
+        return "playlist", choose_playlist([item for _, item in matches], query)
+    raise ValueError("Keine eindeutige Musik gefunden.")
+
+
 async def active_queue(client, player_id):
     queue = await client.player_queues.get_active_queue(player_id)
     if queue is None:
@@ -631,9 +767,15 @@ def is_german(locale):
 def announce(kind, item, locale=None):
     """Say what was found, so a different match than intended is noticed right away."""
     artists = artist_names(item)
-    if kind == "audiobook" and is_german(locale):
+    if is_german(locale):
         by = " von " + artists if artists else ""
-        return "Ich spiele " + item.name + by + "."
+        return {
+            "track": "Ich spiele " + item.name + by,
+            "album": "Ich spiele das Album " + item.name + by,
+            "artist": "Ich spiele Musik von " + item.name,
+            "playlist": "Ich spiele die Playlist " + item.name,
+            "audiobook": "Ich spiele " + item.name + by,
+        }[kind] + "."
     by = " by " + artists if artists else ""
     return {
         "track": "Playing " + item.name + by,
@@ -650,6 +792,9 @@ async def prepare_music(
     """Resolve without changing playback, while Alexa can report search errors."""
     async with connection() as client:
         queue = await active_queue(client, player_id)
+        free_dialog = kind == "free"
+        if free_dialog:
+            kind, query = free_music_request(query)
         if recommended:
             media, label = await recommended_seed(client)
             name = label or "your music"
@@ -659,9 +804,15 @@ async def prepare_music(
         elif kind == "favorites":
             media = await favorite_tracks(client)
             name = "your favorites"
-            announcement = "Playing your favorites."
+            announcement = (
+                "Ich spiele deine Lieblingslieder."
+                if is_german(locale)
+                else "Playing your favorites."
+            )
         else:
-            if kind == "playlist":
+            if free_dialog:
+                kind, item = await find_free_music(client, query, kind)
+            elif kind == "playlist":
                 playlists = await client.music.get_library_playlists(
                     search=query, limit=20, **user_args()
                 )
@@ -1380,6 +1531,7 @@ MUSIC_INTENTS = {
     "PlayArtistIntent": "artist",
     "PlayAlbumIntent": "album",
     "PlayAudiobookIntent": "audiobook",
+    FREE_MUSIC_INTENT: "free",
 }
 INFO_INTENTS = {
     "WhatsPlayingIntent": "current",
@@ -1568,10 +1720,13 @@ class VoiceMusicHandler(AbstractRequestHandler):
         player, user_id = device_mapping.get_route(device_id)
         response = handler_input.response_builder
         if not player:
-            german_book = name == "PlayAudiobookIntent" and is_german(
-                getattr(handler_input.request_envelope.request, "locale", None)
+            german_dialog = (
+                name in {"PlayAudiobookIntent", FREE_MUSIC_INTENT}
+                and is_german(
+                    getattr(handler_input.request_envelope.request, "locale", None)
+                )
             )
-            if german_book:
+            if german_dialog:
                 return say(
                     response, "Bitte ordne diesem Echo zuerst ein Wiedergabegerät zu."
                 )
@@ -1586,16 +1741,21 @@ class VoiceMusicHandler(AbstractRequestHandler):
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():
-            if name == "PlayAudiobookIntent":
+            if name in {"PlayAudiobookIntent", FREE_MUSIC_INTENT}:
                 if is_german(
                     getattr(handler_input.request_envelope.request, "locale", None)
                 ):
-                    prompt = "Welches Hörspiel möchtest du hören?"
+                    prompt = (
+                        "Was möchtest du hören?"
+                        if name == FREE_MUSIC_INTENT
+                        else "Welches Hörspiel möchtest du hören?"
+                    )
                     response.speak(prompt)
                     response.ask(prompt)
                     response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
                     return response.set_should_end_session(False).response
-                return say(response, "Please say an audiobook or audio drama name.")
+                if name == "PlayAudiobookIntent":
+                    return say(response, "Please say an audiobook or audio drama name.")
             return say(response, "Please say a song, artist, album or playlist name.")
         if name == "PlayNextIntent":
             return self._play_next(response, player, handler_input, query)
@@ -1722,7 +1882,8 @@ class VoiceMusicHandler(AbstractRequestHandler):
 
     def _play_music(self, response, player, name, query, locale=None):
         german_book = name == "PlayAudiobookIntent" and is_german(locale)
-        locale_args = {"locale": locale} if german_book else {}
+        german_music = name == FREE_MUSIC_INTENT and is_german(locale)
+        locale_args = {"locale": locale} if german_book or german_music else {}
         try:
             selection = run_now(
                 lambda: prepare_music(
@@ -1737,6 +1898,12 @@ class VoiceMusicHandler(AbstractRequestHandler):
                 6,
             )
         except ValueError as exc:
+            if german_music:
+                return say(
+                    response,
+                    "Ich konnte keine eindeutige Musik finden. "
+                    "Bitte nenne einen Titel, Künstler oder eine Playlist.",
+                )
             if german_book:
                 if isinstance(exc, AudiobookNotFound):
                     return say(response, "Ich konnte das Hörspiel nicht finden.")
@@ -1749,7 +1916,7 @@ class VoiceMusicHandler(AbstractRequestHandler):
                 return say(response, "Ich konnte das Hörspiel nicht vorbereiten.")
             return say(response, str(exc))
         except TimeoutError:
-            if german_book:
+            if german_book or german_music:
                 return say(
                     response,
                     "Die Suche hat zu lange gedauert. Bitte versuche es noch einmal.",
@@ -1760,6 +1927,8 @@ class VoiceMusicHandler(AbstractRequestHandler):
             )
         except Exception:
             logger.exception("Music selection failed")
+            if german_music:
+                return say(response, "Ich konnte die Musik gerade nicht vorbereiten.")
             if german_book:
                 return say(
                     response,

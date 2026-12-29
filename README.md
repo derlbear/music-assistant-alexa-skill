@@ -227,6 +227,12 @@ After updating the skill software, redeploy the existing personal skill using Se
 
 Audiobook voice requests start from the beginning; use resume to continue the existing queue. The dialogue and routine have been verified on a real German Echo. Actual start latency can vary: the skill announces the selection, then Music Assistant provides a stream and Alexa starts playback. Use the Invocations page (`/invocations`) to distinguish search and playback delays. Per-device profile and history attribution must be verified with your own music provider.
 
+### German music dialogue (experimental fork)
+
+Say `Alexa, sage Music Assistant, wähle Musik`. The skill asks `Was möchtest du hören?`. Answer with a song title, artist, album, genre or your own playlist name. Examples: `Popmusik`, `Taylor Swift`, `Lied Hello von Adele`, `meine Lieblingslieder`, `meine Playlist Sommer`. Genres search for relevant catalogue playlists; availability depends on the mapped user's providers. Ambiguous free searches ask for a more specific request instead of playing an unrelated result.
+
+For the routine `Musik bitte`, use the custom action `Sage Music Assistant, wähle Musik` and the requesting Echo as the execution device. The existing audiobook routine can also use the voice trigger `Hörspiel bitte` (instead of or alongside `Hörspiel Kiste`). Its custom action and the internal playback invocation are unchanged. Redeploy the German model after installing a build containing the dialogue.
+
 ## Basic Troubleshooting
 
 ### Status Page
