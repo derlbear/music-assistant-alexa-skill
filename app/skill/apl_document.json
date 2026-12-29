@@ -58,12 +58,73 @@
           "name": "sliderType",
           "description": "Determinate for full control of the slider with transport control. Indeterminate is an ambient progress bar with animation.",
           "type": "string",
-          "default": "determinate"
+          "default": "indeterminate"
+        },
+        {
+          "name": "durationMs",
+          "description": "Current Music Assistant track duration in milliseconds; 0 when unknown.",
+          "type": "number",
+          "default": 0
+        },
+        {
+          "name": "elapsedMs",
+          "description": "Current Music Assistant track position in milliseconds; 0 when unknown.",
+          "type": "number",
+          "default": 0
+        },
+        {
+          "name": "timingAgeMs",
+          "description": "Age of MA's elapsedMs sample in milliseconds at render time; 0 when paused.",
+          "type": "number",
+          "default": 0
+        },
+        {
+          "name": "timingStamp",
+          "description": "Changes whenever MA pushes fresh track timing; re-anchors the local progress clock.",
+          "type": "number",
+          "default": 0
+        },
+        {
+          "name": "liveStream",
+          "description": "True for MA's unbounded live stream paths, where ControlMedia seek is disabled.",
+          "type": "boolean",
+          "default": false
+        },
+        {
+          "name": "paused",
+          "description": "True while playback is paused, so refresh ticks do not age the progress anchor.",
+          "type": "boolean",
+          "default": false
+        },
+        {
+          "name": "queueItemId",
+          "description": "Identity of the current MA queue item, used to re-anchor on a paused track change.",
+          "type": "string",
+          "default": ""
+        },
+        {
+          "name": "incomingElapsedMs",
+          "description": "Latest MA position staged for component-side acceptance.",
+          "type": "number",
+          "default": 0
+        },
+        {
+          "name": "incomingTimingStamp",
+          "description": "Latest MA timing stamp staged for component-side acceptance.",
+          "type": "number",
+          "default": 0
+        },
+        {
+          "name": "incomingQueueItemId",
+          "description": "Queue item identity of the staged timing sample.",
+          "type": "string",
+          "default": ""
         }
       ],
       "item": [
         {
           "type": "Container",
+          "id": "AudioPlayerState",
           "height": "100vh",
           "width": "100vw",
           "bind": [
@@ -78,14 +139,64 @@
               "value": false
             },
             {
+              "name": "paused",
+              "type": "boolean",
+              "value": "${paused}"
+            },
+            {
+              "name": "elapsedMs",
+              "type": "number",
+              "value": "${elapsedMs}"
+            },
+            {
+              "name": "timingStamp",
+              "type": "number",
+              "value": "${timingStamp}"
+            },
+            {
+              "name": "acceptedQueueItemId",
+              "type": "string",
+              "value": "${queueItemId}"
+            },
+            {
+              "name": "timingAnchor",
+              "type": "number",
+              "value": "${Math.min(durationMs > 0 ? durationMs : elapsedMs + (paused ? 0 : timingAgeMs), elapsedMs + (paused ? 0 : timingAgeMs))}"
+            },
+            {
               "name": "videoProgressValue",
+              "type": "number",
+              "value": "${paused ? progressAnchor : timingAnchor}"
+            },
+            {
+              "name": "mediaTotalMs",
               "type": "number",
               "value": 0
             },
             {
               "name": "videoTotalValue",
               "type": "number",
+              "value": "${durationMs > 0 ? durationMs : (liveStream ? 0 : mediaTotalMs)}"
+            },
+            {
+              "name": "progressAnchor",
+              "type": "number",
+              "value": "${timingAnchor}"
+            },
+            {
+              "name": "anchorTime",
+              "type": "number",
+              "value": "${utcTime}"
+            },
+            {
+              "name": "lastTimingStamp",
+              "type": "number",
               "value": 0
+            },
+            {
+              "name": "wasPaused",
+              "type": "boolean",
+              "value": false
             },
             {
               "name": "refreshTick",
@@ -235,7 +346,28 @@
                         },
                         {
                           "type": "SetValue",
-                          "property": "videoTotalValue",
+                          "property": "progressAnchor",
+                          "value": "${videoProgressValue}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "paused",
+                          "value": false
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "anchorTime",
+                          "value": "${utcTime}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "wasPaused",
+                          "value": false
+                        },
+                        {
+                          "type": "SetValue",
+                          "when": "${!liveStream && durationMs <= 0}",
+                          "property": "mediaTotalMs",
                           "value": "${event.duration}"
                         }
                       ],
@@ -245,13 +377,31 @@
                           "componentId": "maReport",
                           "property": "text",
                           "value": "${event.currentTime}|false|0|${utcTime}"
-                        }
-                      ],
-                      "onTrackUpdate": [
+                        },
                         {
                           "type": "SetValue",
-                          "property": "videoTotalValue",
-                          "value": "${event.duration}"
+                          "property": "progressAnchor",
+                          "value": "${durationMs > 0 ? videoProgressValue : event.currentTime}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "videoProgressValue",
+                          "value": "${durationMs > 0 ? videoProgressValue : event.currentTime}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "paused",
+                          "value": true
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "anchorTime",
+                          "value": "${utcTime}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "wasPaused",
+                          "value": true
                         }
                       ],
                       "onTimeUpdate": [
@@ -263,39 +413,118 @@
                         },
                         {
                           "type": "SetValue",
-                          "property": "videoProgressValue",
-                          "value": "${event.currentTime}"
+                          "property": "paused",
+                          "value": "${event.paused}"
                         },
                         {
                           "type": "SetValue",
-                          "componentId": "slider",
-                          "property": "progressValue",
+                          "property": "elapsedMs",
+                          "when": "${!paused || incomingQueueItemId != acceptedQueueItemId}",
+                          "value": "${incomingElapsedMs}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "timingStamp",
+                          "when": "${!paused || incomingQueueItemId != acceptedQueueItemId}",
+                          "value": "${incomingTimingStamp}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "acceptedQueueItemId",
+                          "value": "${incomingQueueItemId}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "progressAnchor",
+                          "when": "${timingStamp != lastTimingStamp}",
+                          "value": "${timingAnchor}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "anchorTime",
+                          "when": "${timingStamp != lastTimingStamp}",
+                          "value": "${utcTime}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "mediaTotalMs",
+                          "when": "${timingStamp != lastTimingStamp}",
+                          "value": 0
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "lastTimingStamp",
+                          "when": "${timingStamp != lastTimingStamp}",
+                          "value": "${timingStamp}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "progressAnchor",
+                          "when": "${wasPaused && !event.paused}",
                           "value": "${videoProgressValue}"
                         },
                         {
                           "type": "SetValue",
-                          "property": "videoTotalValue",
-                          "value": "${event.duration}"
-                        }
-                      ],
-                      "onTrackReady": [
+                          "property": "anchorTime",
+                          "when": "${wasPaused && !event.paused}",
+                          "value": "${utcTime}"
+                        },
                         {
                           "type": "SetValue",
-                          "property": "videoTotalValue",
+                          "property": "wasPaused",
+                          "when": "${event.paused}",
+                          "value": true
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "wasPaused",
+                          "when": "${wasPaused && !event.paused}",
+                          "value": false
+                        },
+                        {
+                          "type": "SetValue",
+                          "when": "${!liveStream && durationMs <= 0}",
+                          "property": "mediaTotalMs",
                           "value": "${event.duration}"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "videoProgressValue",
+                          "value": "${event.paused ? videoProgressValue : (durationMs > 0 ? Math.min(durationMs, Math.max(0, progressAnchor + (utcTime - anchorTime))) : (liveStream ? 0 : event.currentTime))}"
                         }
                       ],
                       "onTrackFail": [
                         {
                           "type": "SetValue",
-                          "property": "videoTotalValue",
-                          "value": "0"
+                          "componentId": "AudioPlayerRoot",
+                          "property": "sliderType",
+                          "value": "indeterminate"
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "mediaTotalMs",
+                          "value": 0
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "videoProgressValue",
+                          "value": 0
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "progressAnchor",
+                          "value": 0
+                        },
+                        {
+                          "type": "SetValue",
+                          "property": "anchorTime",
+                          "value": "${utcTime}"
                         }
                       ]
                     },
                     {
                       "description": "Determinate Slider Container",
-                      "when": "${sliderType != 'indeterminate'}",
+                      "display": "${sliderType != 'indeterminate' ? 'normal' : 'none'}",
                       "type": "Container",
                       "width": "100%",
                       "paddingTop": "@sliderPaddingTop",
@@ -318,9 +547,28 @@
                               "onUpCommand": [
                                 {
                                   "type": "ControlMedia",
+                                  "when": "${!liveStream}",
                                   "componentId": "videoPlayer",
                                   "command": "seek",
                                   "value": "${sliderThumbPosition - videoProgressValue}"
+                                },
+                                {
+                                  "type": "SetValue",
+                                  "when": "${!liveStream}",
+                                  "property": "progressAnchor",
+                                  "value": "${sliderThumbPosition}"
+                                },
+                                {
+                                  "type": "SetValue",
+                                  "when": "${!liveStream}",
+                                  "property": "anchorTime",
+                                  "value": "${utcTime}"
+                                },
+                                {
+                                  "type": "SetValue",
+                                  "when": "${!liveStream}",
+                                  "property": "videoProgressValue",
+                                  "value": "${sliderThumbPosition}"
                                 }
                               ],
                               "onMoveCommand": [
@@ -340,11 +588,24 @@
                             },
                             {
                               "type": "AlexaTransportControls",
+                              "id": "boundedTransportControls",
+                              "display": "${!liveStream ? 'normal' : 'none'}",
                               "mediaComponentId": "videoPlayer",
                               "playPauseToggleButtonId": "playPauseToggleButtonId",
                               "primaryControlSize": "@primaryControlSize",
                               "secondaryControls": "${audioControlType}",
                               "secondaryControlSize": "@secondaryControlSize",
+                              "autoplay": true,
+                              "theme": "${viewport.theme}"
+                            },
+                            {
+                              "type": "AlexaTransportControls",
+                              "id": "liveTransportControls",
+                              "display": "${liveStream ? 'normal' : 'none'}",
+                              "mediaComponentId": "videoPlayer",
+                              "playPauseToggleButtonId": "livePlayPauseToggleButtonId",
+                              "primaryControlSize": "@primaryControlSize",
+                              "secondaryControls": "none",
                               "autoplay": true,
                               "theme": "${viewport.theme}"
                             }
@@ -363,17 +624,27 @@
                     },
                     {
                       "description": "Indeterminate Slider Container",
-                      "when": "${sliderType == 'indeterminate'}",
+                      "display": "${sliderType == 'indeterminate' ? 'normal' : 'none'}",
                       "type": "Container",
                       "width": "100%",
-                      "height": "@sliderIndeterminateHeight",
                       "alignItems": "center",
                       "justifyContent": "end",
-                      "item": [
+                      "items": [
                         {
                           "type": "AlexaProgressBar",
                           "progressBarType": "indeterminate",
+                          "paddingTop": "@sliderPaddingTop",
                           "width": "${viewport.width - (@marginHorizontal*2)}"
+                        },
+                        {
+                          "type": "AlexaTransportControls",
+                          "id": "indeterminateTransportControls",
+                          "mediaComponentId": "videoPlayer",
+                          "playPauseToggleButtonId": "indeterminatePlayPauseToggleButtonId",
+                          "primaryControlSize": "@primaryControlSize",
+                          "secondaryControls": "none",
+                          "autoplay": true,
+                          "theme": "${viewport.theme}"
                         }
                       ]
                     }
@@ -400,7 +671,18 @@
         "headerSubtitle": "${headerSubtitle}",
         "primaryText": "${primaryText}",
         "secondaryText": "${secondaryText}",
-        "sliderType": "determinate"
+        "durationMs": 0,
+        "elapsedMs": 0,
+        "timingAgeMs": 0,
+        "timingStamp": 0,
+        "liveStream": false,
+        "paused": false,
+        "queueItemId": "",
+        "incomingElapsedMs": 0,
+        "incomingTimingStamp": 0,
+        "incomingQueueItemId": "",
+        "audioControlType": "skip",
+        "sliderType": "indeterminate"
       }
     ]
   },

@@ -1,11 +1,10 @@
 """Music Assistant stream push and snapshot endpoints."""
 
-from urllib.parse import urlsplit
-
+import math
 import shared_store
 from app_settings import get_setting
 from flask import jsonify, request
-from public_urls import rewrite_url
+from public_urls import normalize_artwork_url, rewrite_url
 
 
 def register_routes(bp):
@@ -25,18 +24,52 @@ def stream_error(payload):
     return None
 
 
+def _ms(value):
+    """Return a finite, non-negative millisecond value, or None when unusable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value) or value < 0:
+            return None
+    except OverflowError:
+        # math.isfinite converts huge ints to float, which can overflow.
+        return None
+    return int(value)
+
+
+def track_timing(payload):
+    """Extract the current track's queue item, duration and position from MA's push."""
+    queue_item_id = payload.get("queueItemId")
+    duration_ms = _ms(payload.get("durationMs"))
+    elapsed_ms = _ms(payload.get("elapsedMs"))
+    timing = {}
+    if isinstance(queue_item_id, str) and queue_item_id:
+        timing["queueItemId"] = queue_item_id
+    if duration_ms and duration_ms > 0:
+        timing["durationMs"] = duration_ms
+    if elapsed_ms is not None:
+        timing["elapsedMs"] = elapsed_ms
+    return timing
+
+
 def pushed_image(payload, raw_url, base):
-    """Artwork rewritten like the stream, unless it is hosted with its own push."""
+    """Publish MA-served artwork on ``base``, preserving provider origins.
+
+    MA's control API URL is optional; when it is unset, an MA-served stream URL
+    or an explicit MA artwork origin supplies the known MA origin (issue #167).
+    """
     image_url = payload.get("imageUrl")
     if not image_url:
         return image_url
     if not isinstance(image_url, str):
         raise ValueError("imageUrl must be a string")
-    # Provider artwork already hosted elsewhere must retain its own host.
-    image_base = (
-        base if urlsplit(image_url).hostname == urlsplit(raw_url).hostname else ""
+    return normalize_artwork_url(
+        image_url,
+        base,
+        ma_api_url=get_setting("MA_API_URL", ""),
+        ma_artwork_origin=get_setting("MA_ARTWORK_ORIGIN", ""),
+        stream_url=raw_url,
     )
-    return rewrite_url(image_url, image_base)
 
 
 def push_url():
@@ -67,6 +100,7 @@ def push_url():
             # host placeholder in the diagnostics bundle.
             "push_base": request.host_url.rstrip("/"),
             "playerId": player_id,
+            **track_timing(payload),
         }
     )
     answer = {"status": "ok", "version": version}

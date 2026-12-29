@@ -23,8 +23,8 @@ def _load_apl_template():
         return json.load(f)
 
 
-def add_apl(response_builder, start_paused=False):
-    # type: (ResponseFactory, bool) -> None
+def add_apl(response_builder, start_paused=False, paused_offset_ms=None):
+    # type: (ResponseFactory, bool, object) -> None
     """Add the RenderDocumentDirective to the response with APL document."""
     metadata = _get_metadata()
     if not metadata:
@@ -51,16 +51,33 @@ def add_apl(response_builder, start_paused=False):
         logging.debug("Could not set video autoplay in APL template")
 
     try:
-        transport_controls = apl_document["layouts"]["AudioPlayer"]["item"][0]["items"][
+        slider_container = apl_document["layouts"]["AudioPlayer"]["item"][0]["items"][
             2
-        ]["items"][1]["items"][1]["items"][0]["item"][1]
-        transport_controls["autoplay"] = autoplay
+        ]["items"][1]["items"]
+        slider_container[1]["items"][0]["item"][1]["autoplay"] = autoplay
+        slider_container[1]["items"][0]["item"][2]["autoplay"] = autoplay
+        slider_container[3]["items"][1]["autoplay"] = autoplay
     except (KeyError, IndexError):
         logging.debug("Could not set transport autoplay in APL template")
 
     # Update mainTemplate with metadata values
     try:
         main_template_item = apl_document["mainTemplate"]["items"][0]
+        duration = metadata.get("durationMs") or 0
+        live_stream = bool(metadata.get("liveStream"))
+        elapsed = metadata.get("elapsedMs") or 0
+        if (
+            start_paused
+            and isinstance(paused_offset_ms, (int, float))
+            and not isinstance(paused_offset_ms, bool)
+        ):
+            # A session-new pause has no onPause event in this session, so use
+            # the device's last authoritative paused position when available.
+            elapsed = (
+                min(paused_offset_ms, duration)
+                if duration > 0
+                else max(0, paused_offset_ms)
+            )
         main_template_item.update(
             {
                 "audioSources": metadata.get("audioSources", ""),
@@ -71,6 +88,30 @@ def add_apl(response_builder, start_paused=False):
                 "headerSubtitle": metadata.get("headerSubtitle", ""),
                 "primaryText": metadata.get("primaryText", ""),
                 "secondaryText": metadata.get("secondaryText", ""),
+                # MA's track timing (not the unbounded live stream's event.duration)
+                # drives the slider; bounded streams can fall back to event.duration.
+                "durationMs": duration,
+                "elapsedMs": elapsed,
+                # The sample's age keeps a delayed render in sync with playback;
+                # a paused render must not count time spent paused as playback.
+                "timingAgeMs": 0
+                if start_paused
+                else (metadata.get("timingAgeMs") or 0),
+                "paused": bool(start_paused),
+                "queueItemId": metadata.get("queueItemId") or "",
+                "incomingElapsedMs": elapsed,
+                "incomingTimingStamp": metadata.get("timingStamp") or 0,
+                "incomingQueueItemId": metadata.get("queueItemId") or "",
+                "timingStamp": metadata.get("timingStamp") or 0,
+                "liveStream": live_stream,
+                # Live/radio has no queue to skip; play/pause stays available.
+                "audioControlType": "none" if live_stream else "skip",
+                "sliderType": metadata.get("sliderType")
+                or (
+                    "determinate"
+                    if duration > 0 or not live_stream
+                    else "indeterminate"
+                ),
             }
         )
     except (KeyError, IndexError):

@@ -592,6 +592,67 @@ def test_empty_audiobook_query_asks_for_a_title():
     thread.assert_not_called()
 
 
+def test_empty_german_audiobook_query_keeps_dialog_open():
+    hi = handler_input("PlayAudiobookIntent", "")
+    hi.request_envelope.request.locale = "de-DE"
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(v, "prepare_music", AsyncMock()) as prepare,
+        patch.object(v.threading, "Thread") as thread,
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    prompt = "Welches Hörspiel möchtest du hören?"
+    hi.response_builder.speak.assert_called_once_with(prompt)
+    hi.response_builder.ask.assert_called_once_with(prompt)
+    directive = hi.response_builder.add_directive.call_args.args[0]
+    assert directive.slot_to_elicit == "query"
+    hi.response_builder.set_should_end_session.assert_called_once_with(False)
+    prepare.assert_not_awaited()
+    thread.assert_not_called()
+
+
+def test_dialog_answer_uses_current_echo_user():
+    hi = handler_input("PlayAudiobookIntent", "Bibi und Tina Folge 23")
+    hi.request_envelope.request.locale = "de-DE"
+    hi.request_envelope.request.dialog_state = "IN_PROGRESS"
+
+    async def prepare(player, query, kind, **kwargs):
+        assert (player, query, kind) == (
+            "echo-child",
+            "Bibi und Tina Folge 23",
+            "audiobook",
+        )
+        assert v.user_args() == {"user": "child"}
+        return {"announcement": "Ich spiele Folge 23."}
+
+    with (
+        patch.object(
+            v.device_mapping, "get_route", return_value=("echo-child", "child")
+        ),
+        patch.object(v, "prepare_music", side_effect=prepare),
+        patch.object(v.threading, "Thread") as thread,
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    hi.response_builder.speak.assert_called_once_with("Ich spiele Folge 23.")
+    hi.response_builder.set_should_end_session.assert_called_once_with(True)
+    thread.return_value.start.assert_called_once()
+
+
+def test_german_audiobook_dialog_model_declares_slot_prompt():
+    model = json.loads((MODELS / "de-DE.json").read_text(encoding="utf-8"))[
+        "interactionModel"
+    ]
+    assert model["dialog"]["delegationStrategy"] == "SKILL_RESPONSE"
+    dialog = model["dialog"]["intents"][0]
+    assert dialog["name"] == "PlayAudiobookIntent"
+    slot = dialog["slots"][0]
+    assert slot["name"] == "query"
+    assert slot["elicitationRequired"] is True
+    prompt = model["prompts"][0]
+    assert slot["prompts"]["elicitation"] == prompt["id"]
+    assert prompt["variations"][0]["value"] == "Welches Hörspiel möchtest du hören?"
+
+
 def test_audiobook_intent_announces_and_starts_playback():
     hi = handler_input("PlayAudiobookIntent", "Papis Pony")
     with (
@@ -641,7 +702,10 @@ def test_supported_locales_declare_audiobook_intent_without_ambiguous_samples(
     model = json.loads((MODELS / f"{locale}.json").read_text(encoding="utf-8"))
     intents = model["interactionModel"]["languageModel"]["intents"]
     intent = next(i for i in intents if i["name"] == "PlayAudiobookIntent")
-    assert intent["slots"] == [{"name": "query", "type": "AMAZON.SearchQuery"}]
+    expected_slot = {"name": "query", "type": "AMAZON.SearchQuery"}
+    if locale == "de-DE":
+        expected_slot["samples"] = ["{query}"]
+    assert intent["slots"] == [expected_slot]
     assert sample in intent["samples"]
     # SearchQuery needs at least one literal-only sample.
     assert any("{query}" not in s for s in intent["samples"])

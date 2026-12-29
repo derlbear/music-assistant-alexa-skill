@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 import gettext
+import math
 import os
 import re
 import sys
+import time
 from contextvars import ContextVar
+from urllib.parse import urlsplit
 
 # Fuege /app/src/ zum Python-Pfad hinzu
 _app_src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +40,63 @@ MA_COMMAND_FAILED_MSG = _("Sorry, I could not reach Music Assistant to skip the 
 
 _request_info = ContextVar("playback_metadata", default=None)
 
+# MA serves these path segments with an unbounded Content-Length; ExoPlayer
+# reports a bogus multi-hour duration from the 0xFFFFFFFF WAV header for them.
+LIVE_STREAM_SEGMENTS = ("flow", "source", "pluginsource", "announcement")
+
+
+def _is_live_stream(url, duration=0):
+    segments = [part for part in urlsplit(url or "").path.lower().split("/") if part]
+    if any(part in LIVE_STREAM_SEGMENTS for part in segments):
+        return True
+    # MA serves both bounded track files and unbounded radio on /single/;
+    # without a track duration from MA, treat it as live to avoid ExoPlayer's
+    # bogus multi-hour duration from the 0xFFFFFFFF WAV header.
+    return "single" in segments and duration <= 0
+
+
+def _slider_type(live_stream, duration):
+    """Track timing or a bounded stream gives a determinate; otherwise indeterminate."""
+    return "determinate" if duration > 0 or not live_stream else "indeterminate"
+
+
+def _milliseconds(value):
+    """Return a finite, positive millisecond duration, or 0 when unknown."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if not math.isfinite(value) or value <= 0:
+        return 0
+    return int(value)
+
+
+def _elapsed_ms(value):
+    """Return a finite, non-negative millisecond position, or None when unusable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return int(value)
+
+
+def _timing_age_ms(payload):
+    """Age of MA's timing sample in ms, so a delayed render starts at the right position.
+
+    shared_store.set_ma stamps each push with ``timestamp`` (epoch seconds).
+    Painting an APL screen seconds after MA pushed elapsedMs would otherwise
+    seed the progress clock with an old position and add the render delay as
+    lost playback.
+    """
+    timestamp = payload.get("timestamp")
+    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+        return 0
+    try:
+        age = (time.time() - timestamp) * 1000
+    except (OverflowError, OSError, ValueError):
+        return 0
+    if not math.isfinite(age) or age <= 0:
+        return 0
+    return int(age)
+
 
 def _metadata(payload):
     payload = payload or {}
@@ -45,6 +105,17 @@ def _metadata(payload):
     )
     image = payload.get("imageUrl") or ""
     url = re.sub(r"(?i)\.flac(?=$|\?)", ".mp3", payload.get("streamUrl") or "")
+    # AlexaSlider and the Video component both work in milliseconds.
+    duration = _milliseconds(payload.get("durationMs"))
+    elapsed_sample = _elapsed_ms(payload.get("elapsedMs"))
+    elapsed = elapsed_sample or 0
+    if duration and elapsed:
+        elapsed = min(elapsed, duration)
+    # MA player snapshots carry a monotonic `version`; that is the timingStamp
+    # the APL screen watches to re-anchor its clock on fresh pushes. The
+    # /alexa/push-url path (set_alexa) has no version, so its stamp stays 0.
+    version = payload.get("version")
+    live_stream = _is_live_stream(url, duration)
     return {
         "audioSources": url,
         "backgroundImageSource": image,
@@ -54,6 +125,20 @@ def _metadata(payload):
         "headerSubtitle": "",
         "primaryText": payload.get("title") or "",
         "secondaryText": secondary,
+        "queueItemId": payload.get("queueItemId") or "",
+        # MA pushes the current track's timing on play and on track changes;
+        # the APL screen advances elapsed time locally between updates.
+        "durationMs": duration,
+        "elapsedMs": elapsed,
+        "hasElapsedSample": elapsed_sample is not None,
+        # Only a real position sample may be aged; a missing elapsedMs must not
+        # turn the render delay into a fabricated playback position.
+        "timingAgeMs": _timing_age_ms(payload) if elapsed_sample is not None else 0,
+        "timingStamp": version
+        if isinstance(version, int) and not isinstance(version, bool)
+        else 0,
+        "liveStream": live_stream,
+        "sliderType": _slider_type(live_stream, duration),
     }
 
 

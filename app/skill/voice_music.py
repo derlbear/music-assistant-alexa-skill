@@ -14,6 +14,7 @@ from xml.sax.saxutils import escape
 
 import aiohttp
 from ask_sdk_core.dispatch_components import AbstractRequestHandler
+from ask_sdk_model.dialog import ElicitSlotDirective
 from env_secrets import get_env_secret
 from music_assistant_client import MusicAssistantClient
 from music_assistant_client.exceptions import InvalidServerVersion, TransportError
@@ -1589,7 +1590,11 @@ class VoiceMusicHandler(AbstractRequestHandler):
                 if is_german(
                     getattr(handler_input.request_envelope.request, "locale", None)
                 ):
-                    return say(response, "Bitte nenne ein Hörspiel oder Hörbuch.")
+                    prompt = "Welches Hörspiel möchtest du hören?"
+                    response.speak(prompt)
+                    response.ask(prompt)
+                    response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
+                    return response.set_should_end_session(False).response
                 return say(response, "Please say an audiobook or audio drama name.")
             return say(response, "Please say a song, artist, album or playlist name.")
         if name == "PlayNextIntent":
