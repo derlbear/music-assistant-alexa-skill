@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from urllib.parse import urlsplit
 
 import shared_store
 from ask_sdk.standard import StandardSkillBuilder
@@ -484,11 +485,13 @@ class PauseIntentHandler(AbstractRequestHandler):
 
         _sync_to_ma_unless_echo(handler_input, "pause")
 
+        device_id = _device_id_from(handler_input)
         return util.pause(
             text=None,
             response_builder=handler_input.response_builder,
             supports_apl=_supports_apl(handler_input),
             session_new=session_new,
+            player_id=device_mapping.get_player_for_device(device_id),
         )
 
 
@@ -749,7 +752,104 @@ def _report_clock(parts):
     return stamp if abs(time.time() - stamp) < 10 else None
 
 
-def _record_screen_report(player_id, components, stream_url):
+def _tracking(track_offset_ms, queue_item_id, anchor_at, resumed_at, sample_key):
+    return {
+        "track_offset_ms": track_offset_ms,
+        "queue_item_id": queue_item_id,
+        "anchor_at": anchor_at,
+        "resumed_at": resumed_at,
+        "sample_key": sample_key,
+    }
+
+
+def _playing_tracking(previous, info, queue_item_id, same_track, sample_key, now):
+    if not same_track:
+        return None
+    anchor = previous.get("trackOffsetMs")
+    if previous.get("sampleKey") != sample_key:
+        # A fresh timing sample supersedes the retained anchor.
+        anchor = None
+    elif anchor is not None and previous.get("resumedAt") is not None:
+        # Advance the retained position before replacing the resume time.
+        playing_ms = max(0, (now - previous["resumedAt"]) * 1000)
+        anchor = min(anchor + playing_ms, info.get("durationMs", 0) or anchor)
+    return _tracking(anchor, queue_item_id, now, now, sample_key)
+
+
+def _report_tracking(player_id, activity, info, stream_url, offset_ms):
+    """Track-relative anchor and pause/resume timing for a screen report."""
+    previous = shared_store.get_report(player_id) or {}
+    # A partial push without a valid elapsedMs must not invalidate the retained
+    # anchor; carry the previous sample key forward until a real position arrives.
+    current_key = [info.get("timingStamp"), info.get("timestamp")]
+    sample_key = (
+        current_key if info.get("hasElapsedSample") else previous.get("sampleKey")
+    )
+    empty = _tracking(None, None, None, None, sample_key)
+    same_stream = util._playback_identity(previous.get("streamUrl")) == (
+        util._playback_identity(stream_url)
+    )
+    queue_item_id = info.get("queueItemId")
+    same_track = (
+        bool(queue_item_id)
+        and same_stream
+        and previous.get("queueItemId") == queue_item_id
+    )
+    now = time.time()
+    duration = info.get("durationMs", 0)
+    if activity == "PLAYING":
+        return (
+            _playing_tracking(
+                previous, info, queue_item_id, same_track, sample_key, now
+            )
+            or empty
+        )
+    if duration <= 0 or util._playback_identity(info.get("audioSources")) != (
+        util._playback_identity(stream_url)
+    ):
+        return empty
+    if (
+        same_track
+        and previous.get("sampleKey") == sample_key
+        and previous.get("trackOffsetMs") is not None
+        and previous.get("offsetMs") == int(offset_ms)
+    ):
+        # Repeated paused refresh: hold the position captured at the pause.
+        return _tracking(
+            previous["trackOffsetMs"],
+            queue_item_id,
+            previous.get("anchorAt"),
+            None,
+            sample_key,
+        )
+    if (
+        same_track
+        and previous.get("resumedAt") is not None
+        and previous.get("sampleKey") == sample_key
+        and previous.get("trackOffsetMs") is not None
+    ):
+        # A later pause after resume: advance only by time spent playing.
+        playing_ms = max(0, (now - previous["resumedAt"]) * 1000)
+        return _tracking(
+            int(min((previous.get("trackOffsetMs") or 0) + playing_ms, duration)),
+            queue_item_id,
+            now,
+            None,
+            sample_key,
+        )
+    if info.get("hasElapsedSample") and "/flow/" in urlsplit(stream_url).path.lower():
+        return _tracking(
+            int(min(info["elapsedMs"] + info["timingAgeMs"], duration)),
+            queue_item_id,
+            now,
+            None,
+            sample_key,
+        )
+    # Bounded streams already report a track-relative offset from the device.
+    return _tracking(None, queue_item_id, None, None, sample_key)
+
+
+def _record_screen_report(player_id, components, stream_url, info=None):
     """Store the screen's position and playing state from its hidden report."""
     report = components.get("maReport") if isinstance(components, dict) else None
     if not isinstance(report, str) or "|" not in report:
@@ -760,8 +860,20 @@ def _record_screen_report(player_id, components, stream_url):
     except ValueError:
         return
     activity = "PLAYING" if parts[1].strip().lower() == "true" else "PAUSED"
+    tracking = _report_tracking(
+        player_id,
+        activity,
+        info if info is not None else data._metadata(shared_store.get_ma()),
+        stream_url,
+        offset_ms,
+    )
     shared_store.set_report(
-        player_id, activity, offset_ms, stream_url, observed_at=_report_clock(parts)
+        player_id,
+        activity,
+        offset_ms,
+        stream_url,
+        observed_at=_report_clock(parts),
+        **tracking,
     )
 
 
@@ -804,7 +916,9 @@ def _handle_live_page(handler_input, player_id):
     store = shared_store.get_player_snapshot(player_id) or {}
     rendered = shared_store.rendered_stream(player_id, store.get("streamUrl"))
     components = getattr(handler_input.request_envelope.request, "components", None)
-    _record_screen_report(player_id, components, rendered)
+    _record_screen_report(
+        player_id, components, rendered, data._metadata(store or shared_store.get_ma())
+    )
     actions = shared_store.pop_pending(player_id)
     if not actions:
         return None

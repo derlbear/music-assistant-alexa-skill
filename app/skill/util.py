@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import logging
+import math
 import threading
 from urllib.parse import urlsplit, urlunsplit
 
@@ -81,13 +82,27 @@ def audio_data():
 
 
 def _normalize_artwork_url(url):
-    """Normalize a cover/artwork URL for public HTTPS, mirroring other image URLs."""
+    """Publish MA-served artwork on ``MA_HOSTNAME``, preserving provider URLs.
+
+    Metadata refreshes only see the already-published stream URL, so set
+    ``MA_API_URL`` or ``MA_ARTWORK_ORIGIN`` to identify a LAN artwork origin
+    when MA's internal host differs from ``MA_HOSTNAME``.
+    """
     if not url:
         return ""
     try:
         hostname = get_ma_hostname(raise_on_http_scheme=False)
-        if hostname:
-            return replace_ip_in_url(url, hostname)
+        if not hostname:
+            return url
+        from public_urls import normalize_artwork_url
+
+        return normalize_artwork_url(
+            url,
+            hostname,
+            ma_api_url=get_setting("MA_API_URL", ""),
+            ma_artwork_origin=get_setting("MA_ARTWORK_ORIGIN", ""),
+            stream_url=data.get_info().get("audioSources", ""),
+        )
     except Exception:
         pass
     return url
@@ -344,12 +359,57 @@ def stop(text, response_builder):
     return response_builder.response
 
 
-def pause(text, response_builder, supports_apl=False, session_new=False):
+def _playback_identity(url):
+    """Normalized stream path plus query, so changed tokens mean a new playback."""
+    import shared_store
+
+    return (shared_store.stream_key(url), urlsplit(url or "").query)
+
+
+def _paused_offset_ms(player_id):
+    """Return the track-relative paused position for the current stream."""
+    import shared_store
+
+    report = shared_store.get_report(player_id) if player_id else None
+    if not report or report.get("activity") != "PAUSED":
+        return None
+    info = data.get_info()
+    track_offset = report.get("trackOffsetMs")
+    has_track_offset = (
+        bool(info.get("queueItemId"))
+        and isinstance(track_offset, (int, float))
+        and not isinstance(track_offset, bool)
+        and report.get("queueItemId") == info.get("queueItemId")
+    )
+    offset = track_offset if has_track_offset else report.get("offsetMs")
+    if isinstance(offset, bool) or not isinstance(offset, (int, float)):
+        return None
+    if not math.isfinite(offset) or offset < 0:
+        return None
+    current = info.get("audioSources") or ""
+    if not current or _playback_identity(current) != _playback_identity(
+        report.get("streamUrl")
+    ):
+        return None
+    # Raw stream offsets are only track-relative when the stream is not a
+    # continuing /flow/ whose ExoPlayer position accumulates across tracks.
+    if not has_track_offset and "/flow/" in urlsplit(current).path.lower():
+        return None
+    return int(offset)
+
+
+def pause(
+    text, response_builder, supports_apl=False, session_new=False, player_id=None
+):
     if supports_apl and apl_enabled():
         try:
             if session_new:
                 try:
-                    add_apl(response_builder, start_paused=True)
+                    add_apl(
+                        response_builder,
+                        start_paused=True,
+                        paused_offset_ms=_paused_offset_ms(player_id),
+                    )
                 except Exception:
                     logging.exception("Failed to re-render APL on session new")
                 response_builder.set_should_end_session(False)
@@ -381,81 +441,149 @@ def clear(response_builder):
     return response_builder.response
 
 
+def _apl_timing_commands(info):
+    """Commands that refresh the slider from MA's track timing, without resetting its clock.
+
+    The APL document re-anchors its local progress clock in onTimeUpdate when
+    timingStamp changes (a new MA push), so unchanged refreshes leave progress alone.
+    videoTotalValue is derived in the document from durationMs, liveStream and the
+    media-reported total so refreshes never clear a bounded fallback duration.
+    """
+    if "durationMs" not in info and "elapsedMs" not in info:
+        return []
+    duration = info.get("durationMs") or 0
+    elapsed = info.get("elapsedMs") or 0
+    live_stream = bool(info.get("liveStream"))
+    return [
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "durationMs",
+            "value": duration,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "incomingElapsedMs",
+            # Staged for component-side acceptance against the live paused state.
+            "value": elapsed,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "timingAgeMs",
+            "value": info.get("timingAgeMs") or 0,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "incomingTimingStamp",
+            "value": info.get("timingStamp") or 0,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "incomingQueueItemId",
+            "value": info.get("queueItemId") or "",
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "liveStream",
+            "value": live_stream,
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "audioControlType",
+            "value": "none" if live_stream else info.get("audioControlType") or "skip",
+        },
+        {
+            "type": "SetValue",
+            "componentId": "AudioPlayerRoot",
+            "property": "sliderType",
+            "value": data._slider_type(live_stream, duration),
+        },
+    ]
+
+
 def update_apl_metadata(response_builder):
     """Update the APL document with the latest metadata without interrupting playback.
 
-    This function sends ExecuteCommands directives to update only the text and image
-    components, avoiding a full document re-render that would restart audio playback.
+    This function sends ExecuteCommands directives to update only the text, image and
+    timing components, avoiding a full document re-render that would restart audio playback.
     This is called in response to UserEvent requests from the APL document.
     """
     if not apl_enabled():
         return
     try:
-        cover_image = data.get_info().get("coverImageSource", "")
-        background_image = data.get_info().get("backgroundImageSource", "")
+        info = data.get_info()
+        if not info:
+            return
+
+        cover_image = _normalize_artwork_url(info.get("coverImageSource") or "")
+        background_image = _normalize_artwork_url(
+            info.get("backgroundImageSource") or ""
+        )
 
         # Build SetValue commands to update individual components
         commands = []
 
         # Update primary text (song title)
-        if data.get_info().get("primaryText"):
+        if info.get("primaryText"):
             commands.append(
                 {
                     "type": "SetValue",
                     "componentId": "Audio_PrimaryText",
                     "property": "text",
-                    "value": data.get_info()["primaryText"],
+                    "value": info["primaryText"],
                 }
             )
 
-        # Update secondary text (artist/album)
-        if data.get_info().get("secondaryText"):
-            commands.append(
-                {
-                    "type": "SetValue",
-                    "componentId": "Audio_SecondaryText",
-                    "property": "text",
-                    "value": data.get_info()["secondaryText"],
-                }
-            )
+        # Always set secondary text so an item without artist/album clears
+        # the previous item's text (issue #171 review feedback).
+        commands.append(
+            {
+                "type": "SetValue",
+                "componentId": "Audio_SecondaryText",
+                "property": "text",
+                "value": info.get("secondaryText") or "",
+            }
+        )
 
-        # Update cover image and bound data so conditional rendering refreshes.
-        if cover_image:
-            commands.append(
+        # Always set cover and background values (using "" when no artwork is
+        # available) so switching to an item without artwork clears stale images
+        # left on screen by the previous item (issue #171).
+        commands.extend(
+            [
                 {
                     "type": "SetValue",
                     "componentId": "AudioPlayerRoot",
                     "property": "coverImageSource",
                     "value": cover_image,
-                }
-            )
-            commands.append(
+                },
                 {
                     "type": "SetValue",
                     "componentId": "Audio_CoverArt",
                     "property": "imageSource",
                     "value": cover_image,
-                }
-            )
-
-        # Update background image and bound data so layouts recompute.
-        if background_image:
-            commands.append(
+                },
                 {
                     "type": "SetValue",
                     "componentId": "AudioPlayerRoot",
                     "property": "backgroundImageSource",
                     "value": background_image,
-                }
-            )
-            commands.append(
+                },
                 {
                     "type": "SetValue",
                     "componentId": "AlexaBackground",
                     "property": "backgroundImageSource",
                     "value": background_image,
-                }
-            )
+                },
+            ]
+        )
+
+        commands.extend(_apl_timing_commands(info))
 
         # Send ExecuteCommands directive if we have any commands
         if commands:

@@ -1,5 +1,7 @@
 # Music Assistant Alexa Skill
 
+> Experimental fork: [Home Assistant test app](https://github.com/derlbear/music-assistant-alexa-api/tree/test-per-device-ma-user) · [Upstream pull request #176](https://github.com/timlaing/music-assistant-alexa-skill/pull/176). Use the pinned test app for a runnable build; the development branch can contain newer changes than the installed release.
+
 [![Test](https://github.com/timlaing/music-assistant-alexa-skill/actions/workflows/test.yml/badge.svg)](https://github.com/timlaing/music-assistant-alexa-skill/actions/workflows/test.yml)
 [![Docker](https://github.com/timlaing/music-assistant-alexa-skill/actions/workflows/docker-ghcr.yml/badge.svg)](https://github.com/timlaing/music-assistant-alexa-skill/actions/workflows/docker-ghcr.yml)
 [![License](https://img.shields.io/badge/license-Amazon%20Software%20License%201.0-blue.svg)](LICENSE)
@@ -167,6 +169,7 @@ For stable **1.3.0**, edit application settings on `/setup`; standalone environm
 | `ENABLE_APL`          |           No            |              `false`               | Enable rich APL rendering (cover art, title, on-screen playback controls) on Echo Show and other APL-capable devices, instead of the plain AudioPlayer-only flow. Disabled by default for playback stability; set to `true` to opt back into screen rendering and live metadata refresh on supported devices. |
 | `MA_API_URL`          |           *No           |                 —                  | Needed for mapped MA voice controls. Base URL of the Music Assistant control API (normally `http://<MA-LAN-IP>:8095`), used to send commands to the MA player paired with the requesting Echo (see [Device Mapping](#device-mapping) below).                                                                  |
 | `MA_API_TOKEN`        |           *No           |                 —                  | ***REQUIRED** alongside `MA_API_URL` if your MA server enforces authentication. A long-lived token created via MA's own auth flow (`auth/token/create`). Can be provided as a Docker secret the same way as `APP_PASSWORD`.                                                                                   |
+| `MA_ARTWORK_ORIGIN`   |           No            |                 —                  | Optional exact origin of Music Assistant's `/imageproxy/` artwork (for example `http://<MA-LAN-IP>:8097`), used only when the proxy runs on a separate host or a non-default port. Set it in the add-on environment if needed; otherwise the API URL and documented proxy port **8097** identify MA artwork.  |
 
 **Secrets and persistence**
 
@@ -206,6 +209,23 @@ Every locale’s voice model uses the invocation name **music assistant** — th
 | Alexa, ask Music Assistant to start radio                                  | Resume this Echo's current or last station, or pick a random saved one    |
 | Alexa, ask Music Assistant to start BBC Radio 6 Music                      | Start a station saved in the Music Assistant radio library                |
 | Alexa, ask Music Assistant to change to next / previous station            | Move through saved stations alphabetically, only while radio is playing   |
+
+### German audiobook dialogue
+
+The German (`de-DE`) model supports both a direct request and a two-turn dialogue. For example:
+
+- `Alexa, sage Music Assistant, spiele das Hörspiel Bibi und Tina Folge 23.`
+- `Alexa, sage Music Assistant, spiele das Hörspiel.` Alexa asks `Welches Hörspiel möchtest du hören?`; reply with a title or a series and episode number. The skill searches the mapped user's audiobook catalogue without requiring a previously saved playlist or favorite.
+
+To make this easier to say, create an Alexa routine:
+
+1. Set the voice trigger to `Hörspiel Kiste`.
+2. Add a custom action with the text `Sage Music Assistant, spiele das Hörspiel` (without the wake word).
+3. Select the Echo you speak to as the execution device, if available in your Alexa app. This allows one routine to use the requesting device's existing player and user mapping.
+
+After updating the skill software, redeploy the existing personal skill using Setup → Review & deploy so Amazon builds the updated German interaction model. Keep the invocation name `music assistant` because Music Assistant's Alexa provider still uses it for playback. The routine is only a friendly voice trigger, not a second skill.
+
+Audiobook voice requests start from the beginning; use resume to continue the existing queue. The dialogue and routine have been verified on a real German Echo. Actual start latency can vary: the skill announces the selection, then Music Assistant provides a stream and Alexa starts playback. Use the Invocations page (`/invocations`) to distinguish search and playback delays. Per-device profile and history attribution must be verified with your own music provider.
 
 ## Basic Troubleshooting
 
