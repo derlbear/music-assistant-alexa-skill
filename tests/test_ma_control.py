@@ -333,3 +333,49 @@ def test_list_ma_players_caches_failures(monkeypatch, players_cache):
     assert ma_control.list_ma_players() is None
     assert ma_control.list_ma_players() is None
     assert len(calls) == 1
+
+
+@pytest.fixture
+def users_cache(monkeypatch):
+    monkeypatch.setattr(
+        ma_control, "_users_cache", {"at": None, "key": None, "users": None}
+    )
+    monkeypatch.setenv("MA_API_URL", "http://ma:8095")
+    monkeypatch.setenv("MA_API_TOKEN", "tok")
+    return ma_control._users_cache
+
+
+def test_list_ma_users_handles_missing_name_and_caches(monkeypatch, users_cache):
+    records = [
+        SimpleNamespace(user_id="z", display_name=None, username=None, enabled=True),
+        SimpleNamespace(
+            user_id="a", display_name="Apple", username="apple", enabled=True
+        ),
+        SimpleNamespace(
+            user_id="b", display_name="Bee", username="bee", enabled=False
+        ),
+    ]
+    fetch = AsyncMock(return_value=records)
+    clock = [100.0]
+    monkeypatch.setattr(ma_control.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ma_control, "_fetch_users", fetch)
+    expected = [{"user_id": "a", "name": "Apple"}, {"user_id": "z", "name": "z"}]
+    assert ma_control.list_ma_users() == expected
+    assert ma_control.list_ma_users() == expected
+    assert fetch.await_count == 1
+    clock[0] += ma_control._PLAYERS_TTL + 1
+    assert ma_control.list_ma_users() == expected
+    assert fetch.await_count == 2
+
+
+def test_list_ma_users_caches_failure_and_invalidates_changed_credentials(
+    monkeypatch, users_cache
+):
+    fetch = AsyncMock(side_effect=OSError("offline"))
+    monkeypatch.setattr(ma_control, "_fetch_users", fetch)
+    assert ma_control.list_ma_users() is None
+    assert ma_control.list_ma_users() is None
+    assert fetch.await_count == 1
+    monkeypatch.setenv("MA_API_TOKEN", "changed")
+    assert ma_control.list_ma_users() is None
+    assert fetch.await_count == 2

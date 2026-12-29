@@ -265,6 +265,10 @@ def send_player_command(player_id, command):
             lock.release()
 
 
+_users_lock = threading.Lock()
+_users_cache = {"at": None, "key": None, "users": None}
+
+
 async def _fetch_users(server_url, token):
     async with (
         asyncio.timeout(5),
@@ -275,21 +279,39 @@ async def _fetch_users(server_url, token):
 
 
 def list_ma_users():
-    """Only expose enabled user IDs and names, never credentials."""
+    """Only expose enabled user IDs and names, never credentials.
+
+    Cache successes and failures for the same short TTL as players. A changed
+    API URL or token invalidates the cache, and voice commands validate live.
+    """
     server_url = get_env_secret("MA_API_URL")
     token = get_env_secret("MA_API_TOKEN")
     if not server_url or not token:
         return None
-    try:
-        users = asyncio.run(_fetch_users(server_url, token))
-        return sorted(
-            [
-                {"user_id": user.user_id, "name": user.display_name or user.username}
-                for user in users
-                if user.enabled
-            ],
-            key=lambda user: user["name"].casefold(),
-        )
-    except Exception:
-        logger.warning("Could not list Music Assistant users")
-        return None
+    key = (server_url, token)
+    with _users_lock:
+        at = _users_cache["at"]
+        if (
+            _users_cache["key"] == key
+            and at is not None
+            and time.monotonic() - at < _PLAYERS_TTL
+        ):
+            return _users_cache["users"]
+        try:
+            raw = asyncio.run(_fetch_users(server_url, token))
+            users = sorted(
+                [
+                    {
+                        "user_id": user.user_id,
+                        "name": user.display_name or user.username or user.user_id,
+                    }
+                    for user in raw
+                    if user.enabled and user.user_id
+                ],
+                key=lambda user: user["name"].casefold(),
+            )
+        except Exception:
+            logger.warning("Could not list Music Assistant users")
+            users = None
+        _users_cache.update(at=time.monotonic(), key=key, users=users)
+        return users

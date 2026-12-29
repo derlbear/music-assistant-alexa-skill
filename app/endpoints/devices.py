@@ -24,6 +24,7 @@ _SAVE_ERRORS = {
     "unknown-user": "The selected Music Assistant user is unavailable. The mapping was left unchanged.",
     "users-unavailable": "Could not verify the selected Music Assistant user. The mapping was left unchanged.",
     "save-failed": "The mapping could not be saved.",
+    "user-without-player": "Choose a Music Assistant player before assigning a user.",
 }
 
 
@@ -216,15 +217,27 @@ def devices_save():
         known = {player["player_id"] for player in players or []}
         if player_id and known and player_id not in known:
             return redirect(url_for("devices_bp.devices_page", error="unknown-player"))
-        if "user_id" in request.form:
-            user_id = (request.form.get("user_id") or "").strip()
-            if user_id and player_id:
+        # A manual ID is explicit: a stale dropdown submission is not silently
+        # accepted if the user list has gone offline since the page was loaded.
+        manual = "raw_user_id" in request.form and "user_id" not in request.form
+        if "user_id" in request.form or manual:
+            field = "raw_user_id" if manual else "user_id"
+            user_id = (request.form.get(field) or "").strip()
+            if user_id and not player_id:
+                return redirect(
+                    url_for("devices_bp.devices_page", error="user-without-player")
+                )
+            if user_id:
                 users = ma_control.list_ma_users()
-                if users is None:
+                if users is None and not manual:
                     return redirect(
                         url_for("devices_bp.devices_page", error="users-unavailable")
                     )
-                if user_id not in {user["user_id"] for user in users}:
+                # Manual IDs submitted offline are validated before any voice
+                # command runs (enabled user and player permissions).
+                if users is not None and user_id not in {
+                    user["user_id"] for user in users
+                }:
                     return redirect(
                         url_for("devices_bp.devices_page", error="unknown-user")
                     )

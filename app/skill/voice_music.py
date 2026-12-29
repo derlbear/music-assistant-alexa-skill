@@ -788,6 +788,22 @@ def announce(kind, item, locale=None):
     }[kind] + "."
 
 
+def first_audiobook_chapter(item):
+    """Use the first known chapter number; MA numbers ordinary chapters from 1."""
+    chapters = getattr(getattr(item, "metadata", None), "chapters", None) or []
+    valid = [
+        chapter
+        for chapter in chapters
+        if isinstance(getattr(chapter, "position", None), int)
+        and isinstance(getattr(chapter, "start", None), (int, float))
+    ]
+    if valid:
+        return str(min(valid, key=lambda chapter: chapter.start).position)
+    # Search results may omit chapters; the server resolves the full book
+    # during play_media. Older servers support chapter selection via start_item.
+    return "1"
+
+
 async def prepare_music(
     player_id, query="", kind="track", recommended=False, locale=None
 ):
@@ -844,15 +860,30 @@ async def prepare_music(
             "radio": recommended or kind == "track",
             "recommended": recommended,
             "start_from_beginning": kind == "audiobook",
+            "first_chapter": (
+                first_audiobook_chapter(item) if kind == "audiobook" else None
+            ),
         }
 
 
 async def play_without_radio(
-    client, queue_id, media, option, *, start_from_beginning=False
+    client, queue_id, media, option, *, start_from_beginning=False, first_chapter=None
 ):
-    # Explicit False prevents inherited shuffle on finite selections.
-    # A new audiobook request starts at zero rather than its saved bookmark.
-    position_args = {"start_position": 0} if start_from_beginning else {}
+    """Use only the play_media arguments supported by the negotiated MA schema."""
+    schema = getattr(getattr(client, "server_info", None), "schema_version", 0)
+    args = {}
+    if schema >= 51:
+        # Explicit False prevents inherited shuffle on finite selections.
+        args["shuffle"] = False
+    if start_from_beginning:
+        if schema >= 102:
+            # Added in server schema 102; the pinned client's raw command
+            # accepts require_schema and forwards the supported server field.
+            args.update(start_position=0, require_schema=102)
+        else:
+            # Older servers interpret start_item for audiobooks as the chapter
+            # number. Unlike a seek(0), this overrides the saved bookmark.
+            args["start_item"] = first_chapter or "1"
     await playback_requests.write(
         client.send_command,
         "player_queues/play_media",
@@ -860,8 +891,7 @@ async def play_without_radio(
         media=media,
         option=option,
         radio_mode=False,
-        shuffle=False,
-        **position_args,
+        **args,
         **user_args(),
     )
 
@@ -888,6 +918,7 @@ async def play_music_selection(selection):
             media,
             QueueOption.REPLACE,
             start_from_beginning=selection.get("start_from_beginning", False),
+            first_chapter=selection.get("first_chapter"),
         )
         if not selection["radio"]:
             return
