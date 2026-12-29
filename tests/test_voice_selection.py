@@ -15,6 +15,7 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
     async def check_play(self, playlist):
         item = NS(name="Evening" if playlist else "Teardrop", uri="ytmusic://track/123")
         client = NS(
+            server_info=NS(schema_version=51),
             send_command=AsyncMock(),
             music=NS(
                 search=AsyncMock(return_value=NS(tracks=[item])),

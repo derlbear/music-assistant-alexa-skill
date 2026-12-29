@@ -351,9 +351,7 @@ def test_list_ma_users_handles_missing_name_and_caches(monkeypatch, users_cache)
         SimpleNamespace(
             user_id="a", display_name="Apple", username="apple", enabled=True
         ),
-        SimpleNamespace(
-            user_id="b", display_name="Bee", username="bee", enabled=False
-        ),
+        SimpleNamespace(user_id="b", display_name="Bee", username="bee", enabled=False),
     ]
     fetch = AsyncMock(return_value=records)
     clock = [100.0]
