@@ -408,6 +408,60 @@ def select_audiobook(candidates, query, *, aliases=()):
     raise AudiobookNotFound("I could not find that audiobook.")
 
 
+SUGGESTION_QUERIES = {
+    "vorschläge",
+    "vorschläge bitte",
+    "empfiehl mir ein hörspiel",
+    "empfiehl mir ein hörbuch",
+    "such mir ein hörspiel aus",
+}
+
+
+def is_audiobook_suggestion_query(query):
+    return normalized(query) in {normalized(item) for item in SUGGESTION_QUERIES}
+
+
+async def audiobook_suggestions(client):
+    """Return up to three mapped-user audiobook suggestions.
+
+    Recently played audiobooks are preferred, then the mapped user's library
+    fills the list. This keeps suggestions personal without requiring a new
+    recommendation provider or sharing data between Echo users.
+    """
+    args = user_args()
+    recent = []
+    try:
+        recent = await client.music.recently_played(
+            limit=50,
+            media_types=[MediaType.AUDIOBOOK],
+            fully_played_only=False,
+            **({"userid": _route.get()[1]} if user_args() else {}),
+        )
+    except Exception:
+        logger.info("Audiobook suggestions have no readable history", exc_info=True)
+
+    library = await client.music.get_library_audiobooks(limit=500, **args)
+    candidates, _ = group_audiobooks(
+        [item for item in library if getattr(item, "available", True)]
+    )
+    by_key = {normalized(item.name): item.name for item in candidates if item.name}
+    titles = []
+    for item in recent:
+        name = getattr(item, "name", None)
+        key = normalized(name or "")
+        if key in by_key and by_key[key] not in titles:
+            titles.append(by_key[key])
+    remaining = [name for key, name in by_key.items() if name not in titles]
+    shuffle(remaining)
+    titles.extend(remaining)
+    logger.info(
+        "Audiobook suggestions user=%s candidates=%d",
+        args.get("user", "authenticated user"),
+        len(titles),
+    )
+    return titles[:3]
+
+
 async def find_audiobook(client, query):
     """Search the catalogue and mapped user's library, with a paged fallback."""
     args = user_args()
@@ -529,6 +583,11 @@ async def find_audiobook(client, query):
             type(exc).__name__,
         )
         raise
+
+
+async def _suggestion_titles():
+    async with connection() as client:
+        return await audiobook_suggestions(client)
 
 
 def group_audiobooks(items):
@@ -1840,6 +1899,8 @@ class VoiceMusicHandler(AbstractRequestHandler):
             return self._dispatch(handler_input, response, player, name, query)
 
     def _dispatch(self, handler_input, response, player, name, query):
+        if name == "PlayAudiobookIntent" and is_audiobook_suggestion_query(query):
+            return self._suggest_audiobooks(response, player, handler_input)
         if name == "PlayAudiobookIntent":
             session = getattr(
                 getattr(handler_input, "attributes_manager", None),
@@ -1888,6 +1949,23 @@ class VoiceMusicHandler(AbstractRequestHandler):
         return self._play_music(
             response, player, name, query, locale=locale, handler_input=handler_input
         )
+
+    def _suggest_audiobooks(self, response, player, handler_input):
+        try:
+            titles = run_now(lambda: _suggestion_titles(), 5)
+        except Exception:
+            logger.exception("Audiobook suggestions failed")
+            return say(response, "Ich konnte gerade keine Hörspiel-Vorschläge finden.")
+        if not titles:
+            return say(response, "Ich habe noch keine passenden Hörspiel-Vorschläge.")
+        session = getattr(
+            getattr(handler_input, "attributes_manager", None),
+            "session_attributes",
+            None,
+        )
+        if session is not None:
+            session[AUDIOBOOK_CHOICES_KEY] = titles
+        return ask_audiobook_choice(response, titles)
 
     def _start_radio(self, response, player, name, query):
         try:
