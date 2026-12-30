@@ -435,7 +435,7 @@ async def audiobook_suggestions(client):
             limit=50,
             media_types=[MediaType.AUDIOBOOK],
             fully_played_only=False,
-            **args,
+            **({"userid": _route.get()[1]} if user_args() else {}),
         )
     except Exception:
         logger.info("Audiobook suggestions have no readable history", exc_info=True)
