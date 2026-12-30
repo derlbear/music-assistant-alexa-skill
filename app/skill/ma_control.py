@@ -27,11 +27,20 @@ import aiohttp
 from music_assistant_client import MusicAssistantClient
 from music_assistant_client.exceptions import (
     CannotConnect,
+    ConnectionClosed,
     ConnectionFailed,
     InvalidServerVersion,
+    InvalidState,
+    NotConnected,
+    TransportError,
 )
 from music_assistant_models.enums import MediaType
-from music_assistant_models.errors import MusicAssistantError
+from music_assistant_models.errors import (
+    AuthenticationFailed,
+    AuthenticationRequired,
+    InvalidToken,
+    MusicAssistantError,
+)
 
 from env_secrets import get_env_secret
 from . import playback_requests
@@ -518,6 +527,305 @@ def send_player_command(player_id, command, position_ms=None):
     finally:
         if locked:
             lock.release()
+
+
+# Track timing fallback for pushes that omit durationMs/elapsedMs/queueItemId
+# (issue #204). Each query opens a short-lived WebSocket connection, so results
+# and failures are cached briefly to stay well clear of per-refresh polling.
+_TIMING_TTL = 2.0
+_TIMING_FAILURE_TTL = 30.0
+_TIMING_FETCH_TIMEOUT = 2.5
+_TIMING_CANCEL_TIMEOUT = 0.5
+_TIMING_CACHE_MAX_AGE = 120.0
+_timing_lock = threading.Lock()
+_timing_cache = {}
+
+_LIVE_MEDIA_TYPES = {
+    MediaType.RADIO.value,
+    MediaType.PLUGIN_SOURCE.value,
+    MediaType.AUDIO_SOURCE.value,
+    MediaType.FLOW_STREAM.value,
+}
+
+# Connection/credential failures must reach fetch_player_timing's server-wide
+# failure cache; only local per-player/queue command misses are swallowed.
+_MA_UNAVAILABLE_ERRORS = (
+    TransportError,
+    ConnectionClosed,
+    InvalidServerVersion,
+    InvalidState,
+    NotConnected,
+    AuthenticationFailed,
+    AuthenticationRequired,
+    InvalidToken,
+    aiohttp.ClientError,
+    OSError,
+    TimeoutError,
+)
+
+
+def _finite_non_negative(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if not math.isfinite(value) or value < 0:
+            return None
+    except OverflowError:
+        return None
+    return float(value)
+
+
+def _enum_value(value):
+    return getattr(value, "value", value)
+
+
+def _match_player_id(all_players, candidates):
+    if not isinstance(all_players, list):
+        return None
+    rows = [
+        row
+        for row in all_players
+        if isinstance(row, dict) and isinstance(row.get("player_id"), str)
+    ]
+    for candidate in candidates:
+        for row in rows:
+            if row["player_id"] == candidate:
+                return row["player_id"]
+    folded = [(row, row.get("name")) for row in rows]
+    for candidate in candidates:
+        wanted = candidate.casefold()
+        for row, name in folded:
+            if isinstance(name, str) and name.casefold() == wanted:
+                return row["player_id"]
+    return None
+
+
+def _as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _positive_duration(*sources):
+    for source in sources:
+        value = _finite_non_negative(source.get("duration"))
+        if value and value > 0:
+            return value
+    return None
+
+
+def _elapsed_sample(*sources):
+    for source in sources:
+        value = _finite_non_negative(source.get("elapsed_time"))
+        if value is not None:
+            updated = _finite_non_negative(source.get("elapsed_time_last_updated"))
+            return value, updated
+    return None, None
+
+
+def _current_elapsed(elapsed_s, last_updated, state, now):
+    if elapsed_s is None:
+        return None
+    if state == "playing" and last_updated and 0 < last_updated <= now + 60:
+        elapsed_s += max(0.0, now - last_updated)
+    return int(elapsed_s * 1000)
+
+
+def _extract_player_timing(player, queue, now=None):
+    """Build a timing overlay from raw ``players/get`` and ``player_queues/get``."""
+    now = time.time() if now is None else now
+    queue = _as_dict(queue)
+    current_media = _as_dict(player.get("current_media"))
+    current_item = _as_dict(queue.get("current_item"))
+    media_item = _as_dict(current_item.get("media_item"))
+
+    media_type = (
+        media_item.get("media_type")
+        or current_media.get("media_type")
+        or player.get("media_type")
+    )
+    media_type = str(_enum_value(media_type) or "").lower()
+    duration_s = _positive_duration(current_media, current_item, media_item)
+    elapsed_s, last_updated = _elapsed_sample(
+        current_item, queue, current_media, player
+    )
+    state = _enum_value(queue.get("state")) or _enum_value(player.get("playback_state"))
+    elapsed_ms = _current_elapsed(elapsed_s, last_updated, state, now)
+
+    confirmed_live = media_type in _LIVE_MEDIA_TYPES
+    overlay = {}
+    if confirmed_live:
+        # Radio/live streams must stay indeterminate even if MA reports a
+        # container duration or the push carried a stale durationMs.
+        overlay["liveStream"] = True
+        overlay["durationMs"] = 0
+        if elapsed_ms is not None:
+            overlay["elapsedMs"] = elapsed_ms
+    elif duration_s:
+        duration_ms = int(duration_s * 1000)
+        overlay["liveStream"] = False
+        overlay["durationMs"] = duration_ms
+        if elapsed_ms is not None:
+            overlay["elapsedMs"] = min(elapsed_ms, duration_ms)
+    # Without a duration or confirmed live media_type, keep the push's own
+    # duration/live classification rather than downgrading a bounded track.
+    if "elapsedMs" in overlay:
+        # Only a freshly fetched elapsed sample is timestamped at fetch time;
+        # otherwise the merge must retain the push timestamp to age its sample.
+        overlay["timestamp"] = now
+    queue_item_id = current_item.get("queue_item_id") or current_media.get(
+        "queue_item_id"
+    )
+    if isinstance(queue_item_id, str) and queue_item_id:
+        overlay["queueItemId"] = queue_item_id
+    return overlay
+
+
+async def _safe_command(client, command, **kwargs):
+    try:
+        return await client.send_command(command, **kwargs)
+    except _MA_UNAVAILABLE_ERRORS:
+        raise
+    except Exception:
+        # Local per-player/queue misses (unknown player, empty queue, etc.).
+        return None
+
+
+async def _lookup_player(client, candidates):
+    all_players = await _safe_command(client, "players/all")
+    resolved_id = _match_player_id(all_players, candidates)
+    order = ([resolved_id] if resolved_id else []) + list(candidates)
+    for player_id in order:
+        player = await _safe_command(client, "players/get", player_id=player_id)
+        if isinstance(player, dict):
+            return player, player.get("player_id") or player_id
+    return None, None
+
+
+async def _lookup_queue(client, resolved_id, player):
+    queue_ids = [resolved_id]
+    active_source = player.get("active_source")
+    if isinstance(active_source, str) and active_source:
+        queue_ids.insert(0, active_source)
+    for queue_id in queue_ids:
+        queue = await _safe_command(client, "player_queues/get", queue_id=queue_id)
+        if isinstance(queue, dict):
+            return queue
+    return None
+
+
+async def _fetch_player_timing(server_url, token, candidates):
+    """Query ``players/get`` and ``player_queues/get`` for matching timing."""
+    async with (
+        asyncio.timeout(_TIMING_FETCH_TIMEOUT),
+        aiohttp.ClientSession() as session,
+        MusicAssistantClient(server_url, session, token=token) as client,
+    ):
+        player, resolved_id = await _lookup_player(client, candidates)
+        if not player:
+            return None
+        queue = await _lookup_queue(client, resolved_id, player)
+        return _extract_player_timing(player, queue)
+
+
+def _dedupe_refs(candidates):
+    refs = []
+    for ref in candidates or ():
+        if isinstance(ref, str) and ref.strip() and ref.strip() not in refs:
+            refs.append(ref.strip())
+    return refs
+
+
+def _cached_timing(key, down_key):
+    now = time.monotonic()
+    with _timing_lock:
+        entry = _timing_cache.get(key)
+        if entry and now - entry["at"] < entry["ttl"]:
+            return True, entry["overlay"]
+        if entry:
+            _timing_cache.pop(key, None)
+        # An expired player entry must not hide a still-valid server-wide
+        # failure entry (30 s backoff), so check down_key independently.
+        down = _timing_cache.get(down_key)
+        if down and now - down["at"] < down["ttl"]:
+            return True, down["overlay"]
+        cutoff = now - _TIMING_CACHE_MAX_AGE
+        for old_key in [k for k, item in _timing_cache.items() if item["at"] < cutoff]:
+            _timing_cache.pop(old_key, None)
+    return False, None
+
+
+def fetch_player_timing(candidates, stream_url=None, version=None):
+    """Return cached MA track-timing overlay for ``candidates``, or None.
+
+    ``candidates`` are player ids or display names in priority order (mapped
+    player, push ``playerId``, bound player key, stream filename stem). Returns
+    None when ``MA_API_URL``/``MA_API_TOKEN`` are unset, MA is unreachable, or no
+    player matches; never raises into the Alexa response path.
+    """
+    server_url = get_env_secret("MA_API_URL")
+    token = get_env_secret("MA_API_TOKEN")
+    refs = _dedupe_refs(candidates)
+    if not server_url or not token or not refs:
+        return None
+
+    key = (server_url, token, tuple(refs), stream_url or "", version)
+    down_key = (server_url, token, "down")
+    hit, cached_overlay = _cached_timing(key, down_key)
+    if hit:
+        return dict(cached_overlay) if cached_overlay else None
+
+    try:
+        overlay = _run_player_timing(server_url, token, refs)
+        failed = False
+    except Exception as exc:
+        # Never log exception strings or URLs here: they can embed tokens or
+        # MA host details. Class name only is enough to diagnose.
+        logger.warning(
+            "Could not query Music Assistant track timing (%s)",
+            type(exc).__name__,
+        )
+        overlay = None
+        failed = True
+
+    # Cache transport failures server-wide so a down MA does not stall every
+    # player's refresh; successful (and no-match) answers stay per player/URL.
+    with _timing_lock:
+        _timing_cache[down_key if failed else key] = {
+            "at": time.monotonic(),
+            "overlay": overlay if not failed else None,
+            "ttl": _TIMING_FAILURE_TTL if failed else _TIMING_TTL,
+        }
+    return dict(overlay) if overlay else None
+
+
+def _run_player_timing(server_url, token, refs):
+    """Run one timing query with a bounded close that never joins DNS threads.
+
+    ``asyncio.run`` calls ``loop.shutdown_default_executor()`` with a 300s
+    join timeout (Python 3.15), which blocks the Alexa response for minutes
+    when DNS resolution stalls. Managing the loop here and calling
+    ``loop.close()`` (non-blocking executor shutdown) keeps the 2.5s cap real.
+    """
+    loop = asyncio.new_event_loop()
+    task = None
+    try:
+        task = loop.create_task(_fetch_player_timing(server_url, token, refs))
+        return loop.run_until_complete(
+            asyncio.wait_for(task, timeout=_TIMING_FETCH_TIMEOUT)
+        )
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                loop.run_until_complete(
+                    asyncio.wait_for(task, timeout=_TIMING_CANCEL_TIMEOUT)
+                )
+            except (Exception, asyncio.CancelledError):
+                pass
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        loop.close()
 
 
 _users_lock = threading.Lock()
