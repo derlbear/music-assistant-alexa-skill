@@ -1952,9 +1952,7 @@ class VoiceMusicHandler(AbstractRequestHandler):
 
     def _suggest_audiobooks(self, response, player, handler_input):
         try:
-            titles = run_now(
-                lambda: _suggestion_titles(), 5
-            )
+            titles = run_now(lambda: _suggestion_titles(), 5)
         except Exception:
             logger.exception("Audiobook suggestions failed")
             return say(response, "Ich konnte gerade keine Hörspiel-Vorschläge finden.")
