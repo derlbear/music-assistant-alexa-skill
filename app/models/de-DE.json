@@ -61,6 +61,8 @@
             }
           ],
           "samples": [
+            "vorschläge bitte",
+            "vorschläge",
             "vorschläge {query}",
             "vorschläge bitte {query}",
             "empfiehl mir ein hörspiel {query}",
