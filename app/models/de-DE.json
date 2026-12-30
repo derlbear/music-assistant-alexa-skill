@@ -43,7 +43,12 @@
             "spiel das hörbuch {query}",
             "starte das hörbuch {query}",
             "spiele das hörspiel",
-            "spiele das hörbuch"
+            "spiele das hörbuch",
+            "vorschläge",
+            "vorschläge bitte",
+            "empfiehl mir ein hörspiel",
+            "empfiehl mir ein hörbuch",
+            "such mir ein hörspiel aus"
           ]
         },
         {
