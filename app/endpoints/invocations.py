@@ -1,4 +1,4 @@
-from flask import Blueprint, Response, current_app, render_template
+from flask import Blueprint, Response, current_app, render_template, request
 from markupsafe import escape
 from page_nav import nav_html
 import json
@@ -11,6 +11,11 @@ NO_PAYLOAD = "(no payload)"
 NO_RESPONSE = "(no response)"
 NO_TIMESTAMP = "(no timestamp)"
 NO_REQUEST_NAME = "(no request name)"
+
+# Display window for the page, bounded by INTENT_LOGS_MAXLEN retention.
+MAX_INVOCATIONS = 100
+DEFAULT_PAGE_SIZE = 20
+PAGE_SIZES = (10, 20, 50)
 
 
 def _entry_value(entry, *keys):
@@ -216,11 +221,94 @@ def _render_detail(entry, detail_id):
     )
 
 
-def _invocations_body(intent_logs):
-    """Assemble the toolbar, desktop table, mobile cards and detail blocks."""
-    rev = list(reversed(intent_logs))
-    # Number newest highest, matching the previous newest-first numbering.
-    numbered = [(len(intent_logs) - idx, entry) for idx, entry in enumerate(rev)]
+def _page_url(page, page_size):
+    """Build a relative query link so ingress/base path prefixes are kept."""
+    safe_page = escape(int(page))
+    safe_size = escape(int(page_size))
+    if page_size == DEFAULT_PAGE_SIZE:
+        return f"?page={safe_page}"
+    return f"?page={safe_page}&per_page={safe_size}"
+
+
+def _pagination_html(page, page_size, total, total_pages, retained=None):
+    """Render page-size links and Previous/page-number/Next navigation."""
+    sizes = " ".join(
+        (
+            f"<strong aria-current='page'>{size}</strong>"
+            if size == page_size
+            else f"<a href='{_page_url(1, size)}'>{size}</a>"
+        )
+        for size in PAGE_SIZES
+    )
+    count_text = (
+        f"{total} of {retained} invocations shown"
+        if retained is not None and retained > total
+        else f"{total} invocations logged"
+    )
+    toolbar = (
+        f"<div class='ma-toolbar'><span class='ma-muted'>{count_text}</span>"
+        f"<span class='ma-muted'>Per page: {sizes}</span></div>"
+    )
+    if total_pages <= 1:
+        return toolbar, ""
+    parts = []
+    if page > 1:
+        parts.append(
+            f"<a class='ma-button' href='{_page_url(page - 1, page_size)}'>Previous</a>"
+        )
+    else:
+        parts.append(
+            "<span class='ma-button ma-disabled' aria-disabled='true'>Previous</span>"
+        )
+    for num in range(1, total_pages + 1):
+        if num == page:
+            parts.append(
+                f"<span class='ma-button ma-primary' aria-current='page'>{num}</span>"
+            )
+        else:
+            parts.append(
+                f"<a class='ma-button' href='{_page_url(num, page_size)}'>{num}</a>"
+            )
+    if page < total_pages:
+        parts.append(
+            f"<a class='ma-button' href='{_page_url(page + 1, page_size)}'>Next</a>"
+        )
+    else:
+        parts.append(
+            "<span class='ma-button ma-disabled' aria-disabled='true'>Next</span>"
+        )
+    nav = (
+        "<nav class='ma-pagination' aria-label='Invocations pages'>"
+        + "".join(parts)
+        + "</nav>"
+    )
+    return toolbar, nav
+
+
+def _invocations_body(
+    intent_logs,
+    page=1,
+    page_size=DEFAULT_PAGE_SIZE,
+    window_cap=MAX_INVOCATIONS,
+):
+    """Assemble a paginated slice of the last window_cap invocations."""
+    all_logs = list(intent_logs)
+    capped = all_logs[-window_cap:] if window_cap > 0 else []
+    total = len(capped)
+    if page_size not in PAGE_SIZES:
+        page_size = DEFAULT_PAGE_SIZE
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(1, min(page, total_pages))
+    start = (page - 1) * page_size
+    end = min(start + page_size, total)
+    rev = list(reversed(capped))
+    window = rev[start:end]
+    # Number newest highest across the capped window, matching prior numbering.
+    numbered = [(total - (start + idx), entry) for idx, entry in enumerate(window)]
     rows, cards, details = [], [], []
     for entry_id, entry in numbered:
         if not isinstance(entry, dict):
@@ -229,9 +317,8 @@ def _invocations_body(intent_logs):
         rows.append(_render_row(entry_id, entry, detail_id))
         cards.append(_render_record(entry_id, entry, detail_id))
         details.append(_render_detail(entry, detail_id))
-    toolbar = (
-        f"<div class='ma-toolbar'><span class='ma-muted'>"
-        f"{len(numbered)} invocations logged</span></div>"
+    toolbar, pagination = _pagination_html(
+        page, page_size, total, total_pages, retained=len(all_logs)
     )
     table = (
         "<table class='ma-table'><thead><tr><th>Time</th><th>Request</th>"
@@ -239,7 +326,7 @@ def _invocations_body(intent_logs):
         + "".join(rows)
         + "</tbody></table>"
     )
-    return toolbar + table + "".join(cards) + "".join(details)
+    return toolbar + table + "".join(cards) + "".join(details) + pagination
 
 
 def _invocations_response(body):
@@ -264,7 +351,13 @@ def _invocations_response(body):
 def invocations():
     intent_logs = current_app.config.get("INTENT_LOGS", [])
     if intent_logs:
-        body = _invocations_body(intent_logs)
+        page = request.args.get("page", default=1, type=int)
+        page_size = request.args.get("per_page", default=DEFAULT_PAGE_SIZE, type=int)
+        maxlen = current_app.config.get("INTENT_LOGS_MAXLEN", 500)
+        window_cap = max(1, min(MAX_INVOCATIONS, maxlen or 500))
+        body = _invocations_body(
+            intent_logs, page=page, page_size=page_size, window_cap=window_cap
+        )
     else:
         body = '<div class="muted">No invocations logged</div>'
     return _invocations_response(body)
