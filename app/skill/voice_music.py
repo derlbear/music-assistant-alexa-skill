@@ -1722,6 +1722,7 @@ HANDLED_INTENTS = (
         "PlayFavoritesIntent",
         "PlayNextIntent",
         "ResumeMusicIntent",
+        "AudiobookSuggestionsIntent",
     }
 )
 
@@ -1883,6 +1884,7 @@ class VoiceMusicHandler(AbstractRequestHandler):
         if not player:
             german_dialog = name in {
                 "PlayAudiobookIntent",
+                "AudiobookSuggestionsIntent",
                 FREE_MUSIC_INTENT,
             } and is_german(
                 getattr(handler_input.request_envelope.request, "locale", None)
@@ -1899,9 +1901,7 @@ class VoiceMusicHandler(AbstractRequestHandler):
             return self._dispatch(handler_input, response, player, name, query)
 
     def _dispatch(self, handler_input, response, player, name, query):
-        if name == "PlayAudiobookIntent" and is_audiobook_suggestion_query(query):
-            return self._suggest_audiobooks(response, player, handler_input)
-        if name == "PlayAudiobookIntent":
+        if name in {"PlayAudiobookIntent", "AudiobookSuggestionsIntent"}:
             session = getattr(
                 getattr(handler_input, "attributes_manager", None),
                 "session_attributes",
@@ -1916,6 +1916,9 @@ class VoiceMusicHandler(AbstractRequestHandler):
                     return ask_audiobook_choice(response, pending)
                 session.pop(AUDIOBOOK_CHOICES_KEY, None)
                 query = choice
+                name = "PlayAudiobookIntent"
+            elif name == "AudiobookSuggestionsIntent" or is_audiobook_suggestion_query(query):
+                return self._suggest_audiobooks(response, player, handler_input)
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():
