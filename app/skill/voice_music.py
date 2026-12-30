@@ -454,7 +454,11 @@ async def audiobook_suggestions(client):
     remaining = [name for key, name in by_key.items() if name not in titles]
     shuffle(remaining)
     titles.extend(remaining)
-    logger.info(\n        "Audiobook suggestions user=%s candidates=%d",\n        args.get("user", "authenticated user"),\n        len(titles),\n    )
+    logger.info(
+        "Audiobook suggestions user=%s candidates=%d",
+        args.get("user", "authenticated user"),
+        len(titles),
+    )
     return titles[:3]
 
 
