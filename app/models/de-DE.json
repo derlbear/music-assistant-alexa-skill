@@ -52,6 +52,23 @@
           ]
         },
         {
+          "name": "AudiobookSuggestionsIntent",
+          "slots": [
+            {
+              "name": "query",
+              "type": "AMAZON.SearchQuery",
+              "samples": ["{query}"]
+            }
+          ],
+          "samples": [
+            "vorschläge {query}",
+            "vorschläge bitte {query}",
+            "empfiehl mir ein hörspiel {query}",
+            "empfiehl mir ein hörbuch {query}",
+            "such mir ein hörspiel aus {query}"
+          ]
+        },
+        {
           "name": "PlayMusicDialogIntent",
           "slots": [
             {
