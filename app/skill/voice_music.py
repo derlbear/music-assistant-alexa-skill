@@ -1917,7 +1917,9 @@ class VoiceMusicHandler(AbstractRequestHandler):
                 session.pop(AUDIOBOOK_CHOICES_KEY, None)
                 query = choice
                 name = "PlayAudiobookIntent"
-            elif name == "AudiobookSuggestionsIntent" or is_audiobook_suggestion_query(\n                query\n            ):
+            elif name == "AudiobookSuggestionsIntent" or is_audiobook_suggestion_query(
+                query
+            ):
                 return self._suggest_audiobooks(response, player, handler_input)
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
