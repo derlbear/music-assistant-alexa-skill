@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import sys
 
@@ -26,20 +27,14 @@ def _load_apl_template():
 
 
 def _set_autoplay(apl_document, autoplay):
-    try:
-        video_component = apl_document["layouts"]["AudioPlayer"]["item"][0]["items"][2][
-            "items"
-        ][1]["items"][0]
-        video_component["autoplay"] = autoplay
-    except (KeyError, IndexError):
-        logging.debug("Could not set video autoplay in APL template")
+    """Keep the transport control icons in sync with AudioPlayer's paused state."""
     try:
         slider_container = apl_document["layouts"]["AudioPlayer"]["item"][0]["items"][
             2
         ]["items"][1]["items"]
-        slider_container[1]["items"][0]["item"][1]["autoplay"] = autoplay
-        slider_container[1]["items"][0]["item"][2]["autoplay"] = autoplay
-        slider_container[3]["items"][1]["autoplay"] = autoplay
+        slider_container[0]["items"][0]["item"][1]["autoplay"] = autoplay
+        slider_container[0]["items"][0]["item"][2]["autoplay"] = autoplay
+        slider_container[2]["items"][1]["autoplay"] = autoplay
     except (KeyError, IndexError):
         logging.debug("Could not set transport autoplay in APL template")
 
@@ -54,14 +49,32 @@ def _paused_elapsed(paused_offset_ms, duration, elapsed):
     return min(paused_offset_ms, duration) if duration > 0 else max(0, paused_offset_ms)
 
 
-def _template_values(metadata, start_paused, paused_offset_ms):
+def _initial_elapsed(initial_offset_ms, duration, elapsed):
+    if (
+        not isinstance(initial_offset_ms, (int, float))
+        or isinstance(initial_offset_ms, bool)
+        or not math.isfinite(initial_offset_ms)
+        or initial_offset_ms < 0
+    ):
+        return elapsed, False
+    return (
+        min(initial_offset_ms, duration) if duration > 0 else int(initial_offset_ms)
+    ), True
+
+
+def _template_values(metadata, start_paused, paused_offset_ms, initial_offset_ms=None):
     duration = metadata.get("durationMs") or 0
     live_stream = bool(metadata.get("liveStream"))
     stamp = metadata.get("timingStamp") or 0
     queue_item = metadata.get("queueItemId") or ""
     elapsed = metadata.get("elapsedMs") or 0
+    use_initial_offset = False
     if start_paused:
         elapsed = _paused_elapsed(paused_offset_ms, duration, elapsed)
+    elif initial_offset_ms is not None:
+        elapsed, use_initial_offset = _initial_elapsed(
+            initial_offset_ms, duration, elapsed
+        )
     # MA's track timing (not the unbounded live stream's event.duration)
     # drives the slider; bounded streams can fall back to event.duration.
     slider_type = metadata.get("sliderType") or (
@@ -78,15 +91,20 @@ def _template_values(metadata, start_paused, paused_offset_ms):
         "secondaryText": metadata.get("secondaryText", ""),
         "durationMs": duration,
         "elapsedMs": elapsed,
-        # The sample's age keeps a delayed render in sync with playback;
-        # a paused render must not count time spent paused as playback.
-        "timingAgeMs": 0 if start_paused else (metadata.get("timingAgeMs") or 0),
+        # The sample's age keeps a delayed render in sync with playback; a
+        # paused render or a PlayDirective starting at `offset` must not age it.
+        "timingAgeMs": (
+            0
+            if start_paused or use_initial_offset
+            else (metadata.get("timingAgeMs") or 0)
+        ),
         "paused": bool(start_paused),
         "queueItemId": queue_item,
         "incomingElapsedMs": elapsed,
         "incomingTimingStamp": stamp,
         "incomingQueueItemId": queue_item,
         "timingStamp": stamp,
+        "hasElapsedSample": bool(metadata.get("hasElapsedSample")),
         "liveStream": live_stream,
         # Live/radio has no queue to skip; play/pause stays available.
         "audioControlType": "none" if live_stream else "skip",
@@ -95,9 +113,13 @@ def _template_values(metadata, start_paused, paused_offset_ms):
 
 
 def add_apl(
-    response_builder, start_paused=False, paused_offset_ms=None, device_id=None
+    response_builder,
+    start_paused=False,
+    paused_offset_ms=None,
+    device_id=None,
+    initial_offset_ms=None,
 ):
-    # type: (ResponseFactory, bool, object, object) -> None
+    # type: (ResponseFactory, bool, object, object, object) -> None
     """Add the RenderDocumentDirective to the response with APL document."""
     metadata = _get_metadata(device_id) if device_id else _get_metadata()
     if not metadata:
@@ -108,7 +130,9 @@ def add_apl(
     _set_autoplay(apl_document, not start_paused)
     try:
         apl_document["mainTemplate"]["items"][0].update(
-            _template_values(metadata, start_paused, paused_offset_ms)
+            _template_values(
+                metadata, start_paused, paused_offset_ms, initial_offset_ms
+            )
         )
     except (KeyError, IndexError):
         logging.warning("Could not update mainTemplate in APL document")
