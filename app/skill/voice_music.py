@@ -280,7 +280,7 @@ def audiobook_search_tokens(value):
     """Return spoken title/author words used for safe cross-field matching."""
     return {
         normalized(word)
-        for word in re.findall(r"[^\\W_]+", value, re.UNICODE)
+        for word in re.findall(r"[^\W_]+", value, re.UNICODE)
         if normalized(word)
     }
 
@@ -420,8 +420,7 @@ def select_audiobook(candidates, query, *, aliases=()):
         )
         # Deezer stores series/brand in authors and the episode title in
         # name. Match all spoken words across both fields, but keep this
-        # token-based (rather than substring-based) so Markt does not match
-        # Weihnachtsmarkt accidentally.
+        # token-based so multi-word queries can span author and title fields.
         tiers.append(
             [item for item in candidates if audiobook_matches_author_and_title(item, query)]
         )
