@@ -442,7 +442,11 @@ def select_audiobook(candidates, query, *, aliases=()):
         # name. Match all spoken words across both fields, but keep this
         # token-based so multi-word queries can span author and title fields.
         tiers.append(
-            [item for item in candidates if audiobook_matches_author_and_title(item, query)]
+            [
+                item
+                for item in candidates
+                if audiobook_matches_author_and_title(item, query)
+            ]
         )
     elif episode is not None:
         tiers.append(
