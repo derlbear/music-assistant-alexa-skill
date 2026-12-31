@@ -276,6 +276,32 @@ def audiobook_author_keys(item):
     }
 
 
+def audiobook_search_tokens(value):
+    """Return spoken title/author words used for safe cross-field matching."""
+    return {
+        normalized(word)
+        for word in re.findall(r"[^\\W_]+", value, re.UNICODE)
+        if normalized(word)
+    }
+
+
+def audiobook_matches_author_and_title(item, query):
+    """Match a query such as Was ist was Eulen across author and title."""
+    requested = audiobook_search_tokens(query)
+    if not requested:
+        return False
+    values = [getattr(item, "name", "")]
+    authors = getattr(item, "authors", None) or []
+    if isinstance(authors, str):
+        authors = [authors]
+    values.extend(
+        entry if isinstance(entry, str) else getattr(entry, "name", "")
+        for entry in authors
+    )
+    available = set().union(*(audiobook_search_tokens(value) for value in values))
+    return requested <= available
+
+
 def compact_episode_query(query):
     """Build the provider-friendly series + number query used by MA search."""
     match = _EPISODE_LABEL.search(query)
@@ -391,6 +417,13 @@ def select_audiobook(candidates, query, *, aliases=()):
                 for item, item_series, item_title in eligible
                 if qualifier in item_series + item_title
             ]
+        )
+        # Deezer stores series/brand in authors and the episode title in
+        # name. Match all spoken words across both fields, but keep this
+        # token-based (rather than substring-based) so Markt does not match
+        # Weihnachtsmarkt accidentally.
+        tiers.append(
+            [item for item in candidates if audiobook_matches_author_and_title(item, query)]
         )
     elif episode is not None:
         tiers.append(
