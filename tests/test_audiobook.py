@@ -289,6 +289,11 @@ def test_series_and_episode_match_separate_author_metadata(query):
     assert v.select_audiobook([*others, chosen], query) is chosen
 
 
+def test_query_matches_author_and_title_fields():
+    chosen = book("Eulen - Jäger der Nacht", authors=("Was ist was",))
+    assert v.select_audiobook([chosen], "Was ist was Eulen") is chosen
+
+
 def test_series_episode_matching_rejects_unrelated_or_ambiguous_author():
     unrelated = book("Folge 113: Andere Geschichte", authors=("Andere Reihe",))
     with pytest.raises(v.AudiobookNotFound):
