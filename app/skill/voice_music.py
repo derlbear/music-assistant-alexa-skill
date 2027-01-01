@@ -129,6 +129,7 @@ _SERIES_CONJUNCTION = re.compile(r"\b(?:und|and)\b|&", re.I)
 
 _GERMAN_EPISODE_LABEL = re.compile(r"\b(?:folge|teil)\b", re.I)
 _GERMAN_WORD = re.compile(r"[a-zäöüß]+", re.I)
+_NON_GERMAN_WORD = re.compile(r"[^a-zäöüß\s-]", re.I)
 _GERMAN_UNITS = {
     "null": 0,
     "ein": 1,
@@ -723,12 +724,12 @@ def audiobook_choice_query(query):
     words = list(re.finditer(r"[a-zäöüß]+", query, re.I))
     for start in range(len(words) - 1, max(-1, len(words) - 11), -1):
         tail = query[words[start].start() :]
-        if re.search(r"[^a-zäöüß\s-]", tail, re.I):
+        if _NON_GERMAN_WORD.search(tail):
             break
-        prefix = re.sub(
-            r"\s+nummer$", "", query[: words[start].start()].rstrip(), flags=re.I
-        )
-        if not prefix.strip():
+        prefix = query[: words[start].start()].rstrip()
+        if prefix.casefold().endswith("nummer"):
+            prefix = prefix[:-6].rstrip()
+        if not prefix:
             break
         value = german_cardinal(tail)
         if value is not None:
