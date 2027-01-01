@@ -1862,6 +1862,19 @@ class VoiceMusicHandler(AbstractRequestHandler):
             query = choice
         return None, query, resolved_item
 
+    def _empty_query_response(self, handler_input, response, name):
+        if name == "PlayAudiobookIntent":
+            if is_german(
+                getattr(handler_input.request_envelope.request, "locale", None)
+            ):
+                prompt = "Welches Hörspiel möchtest du hören?"
+                response.speak(prompt)
+                response.ask(prompt)
+                response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
+                return response.set_should_end_session(False).response
+            return say(response, "Please say an audiobook or audio drama name.")
+        return say(response, "Please say a song, artist, album or playlist name.")
+
     def _dispatch(self, handler_input, response, player, name, query):
         resolved_item = None
         if name == "PlayAudiobookIntent":
@@ -1873,17 +1886,7 @@ class VoiceMusicHandler(AbstractRequestHandler):
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():
-            if name == "PlayAudiobookIntent":
-                if is_german(
-                    getattr(handler_input.request_envelope.request, "locale", None)
-                ):
-                    prompt = "Welches Hörspiel möchtest du hören?"
-                    response.speak(prompt)
-                    response.ask(prompt)
-                    response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
-                    return response.set_should_end_session(False).response
-                return say(response, "Please say an audiobook or audio drama name.")
-            return say(response, "Please say a song, artist, album or playlist name.")
+            return self._empty_query_response(handler_input, response, name)
         if name == "PlayNextIntent":
             return self._play_next(response, player, handler_input, query)
         if name in SONG_INTENTS:
