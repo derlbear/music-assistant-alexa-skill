@@ -726,7 +726,7 @@ def audiobook_choice_query(query):
     for start in range(max(0, len(words) - 10), len(words)):
         tail = query[words[start].start() :]
         if _NON_GERMAN_WORD.search(tail):
-            break
+            continue
         prefix = query[: words[start].start()].rstrip()
         if prefix.casefold().endswith("nummer"):
             prefix = prefix[:-6].rstrip()
@@ -743,6 +743,13 @@ def audiobook_choice_match(titles, query):
     index = audiobook_choice_index(query, len(titles))
     if index is not None and 1 <= index <= len(titles):
         return index - 1
+    literal = normalized(query)
+    if literal:
+        exact = [
+            pos for pos, title in enumerate(titles) if normalized(title) == literal
+        ]
+        if len(exact) == 1:
+            return exact[0]
     requested = normalized(audiobook_choice_query(query))
     if not requested:
         return None

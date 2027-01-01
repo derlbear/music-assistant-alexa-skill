@@ -923,6 +923,16 @@ def test_audiobook_choice_accepts_compound_german_number():
     assert v.audiobook_choice(titles, "Reihe hundert eins") == titles[0]
 
 
+def test_audiobook_choice_prefers_exact_literal_title():
+    titles = ["Die wilden Hühner zwei", "Die wilden Hühner (2)"]
+    assert v.audiobook_choice(titles, "Die wilden Hühner zwei") == titles[0]
+
+
+def test_audiobook_choice_handles_punctuation_before_spoken_suffix():
+    titles = ["Bibi & Tina (1)", "Bibi & Tina (2)"]
+    assert v.audiobook_choice(titles, "Bibi & Tina zwei") == titles[1]
+
+
 def test_audiobook_choice_accepts_spoken_number_and_title():
     titles = ["Asterix und Obelix 1", "Asterix und Obelix 2", "Bei den Affen"]
     assert v.audiobook_choice(titles, "eins") == titles[0]
