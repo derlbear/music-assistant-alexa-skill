@@ -117,11 +117,12 @@ _NUMBERED_TITLE = re.compile(r"^\s*(\d+)\s*:\s*")
 
 
 def _trailing_episode(query):
-    """Split a trailing episode number off a spoken series name, if present."""
+    """Split a trailing decimal episode number off a spoken series name."""
     parts = query.rstrip().rsplit(None, 1)
-    if len(parts) == 2 and parts[1].isdecimal() and parts[0].rstrip():
-        return parts[0].rstrip(), int(parts[1])
-    return None
+    if len(parts) < 2:
+        return None
+    series, number = parts[0].rstrip(), parts[1]
+    return (series, int(number)) if series and number.isdecimal() else None
 
 
 _SERIES_CONJUNCTION = re.compile(r"\b(?:und|and)\b|&", re.I)
@@ -186,33 +187,40 @@ def _german_under_thousand(word):
     return count * 100 + rest if count and rest is not None else None
 
 
+def _german_scaled(word, scale, multiplier):
+    count_word, sep, suffix = word.partition(scale)
+    if not sep:
+        return None
+    count = _german_under_thousand(count_word or "ein")
+    rest = _german_under_thousand(suffix.removeprefix("und")) if suffix else 0
+    return count * multiplier + rest if count and rest is not None else None
+
+
 def german_cardinal(value):
     """Parse German cardinal number words, including Alexa's spaced compounds."""
     key = normalized(value).replace("ue", "u").replace("oe", "o")
     if not key:
         return None
-    thousands, sep, suffix = key.partition("tausend")
-    if not sep:
-        return _german_under_thousand(key)
-    count = _german_under_thousand(thousands or "ein")
-    rest = _german_under_thousand(suffix.removeprefix("und")) if suffix else 0
-    return count * 1000 + rest if count and rest is not None else None
+    return (
+        _german_scaled(key, "tausend", 1000)
+        if "tausend" in key
+        else _german_under_thousand(key)
+    )
+
+
+_NON_GERMAN_NUMBER_CHAR = re.compile(r"[^a-zäöüß\s-]", re.I)
 
 
 def _labeled_episode(query, label):
-    # Keep any subtitle after the longest valid number-word prefix intact.
-    # Tokenising handles repeated spaces and spaced hyphens without backtracking,
-    # and stops at subtitle punctuation such as a colon.
     tail = query[label.end() :]
+    boundary = _NON_GERMAN_NUMBER_CHAR.search(tail)
     words = list(_GERMAN_WORD.finditer(tail))[:10]
-    for index in range(len(words), 0, -1):
-        end = words[index - 1].end()
-        prefix = tail[:end]
-        if re.search(r"[^a-zäöüß\s-]", prefix, re.I):
+    for word in reversed(words):
+        end = word.end()
+        if boundary is not None and boundary.start() < end:
             continue
-        value = german_cardinal(prefix)
+        value = german_cardinal(tail[:end])
         if value is not None:
-            # Alexa sometimes inserts a second article before a series.
             series = re.sub(
                 r"^(?:der|die|das)\s+(?=(?:der|die|das)\b)",
                 "",
@@ -224,12 +232,10 @@ def _labeled_episode(query, label):
 
 
 def _trailing_spoken_episode(query):
-    # Leave standalone number-word titles and titles like "Die drei" intact.
-    # Inspect at most 10 trailing word tokens without a backtracking regex.
     for word in list(_GERMAN_WORD.finditer(query))[-10:]:
         start = word.start()
         suffix = query[start:]
-        if re.search(r"[^a-zäöüß\s-]", suffix, re.I):
+        if _NON_GERMAN_NUMBER_CHAR.search(suffix):
             continue
         prefix = query[:start].rstrip()
         if not prefix or prefix.casefold() in {"der", "die", "das", "ein", "eine"}:
