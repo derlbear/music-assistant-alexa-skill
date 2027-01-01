@@ -873,6 +873,56 @@ def test_audiobook_choice_accepts_spoken_label_suffix():
     assert v.audiobook_choice(titles, "Asterix drei") == titles[2]
 
 
+def test_ambiguous_audiobook_labels_avoid_literal_collisions():
+    hi = handler_input("PlayAudiobookIntent", "Asterix")
+    hi.request_envelope.request.locale = "de-DE"
+    hi.attributes_manager = NS(session_attributes={})
+    choices = [
+        book("Asterix", uri="deezer://audiobook/1"),
+        book("Asterix", uri="deezer://audiobook/2"),
+        book("Asterix (2)", uri="deezer://audiobook/3"),
+    ]
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(
+            v,
+            "prepare_music",
+            AsyncMock(side_effect=v.AudiobookAmbiguous("multiple", choices)),
+        ),
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    assert hi.attributes_manager.session_attributes[v.AUDIOBOOK_CHOICES_KEY] == [
+        "Asterix (1)",
+        "Asterix (3)",
+        "Asterix (2)",
+    ]
+    selection = {
+        "announcement": "Ich spiele Asterix (2).",
+        "media": "deezer://audiobook/3",
+        "queue_id": "echo",
+        "radio": False,
+    }
+    hi2 = handler_input("PlayAudiobookIntent", "Nummer drei")
+    hi2.request_envelope.request.locale = "de-DE"
+    hi2.attributes_manager = hi.attributes_manager
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(v.threading, "Thread"),
+        patch.object(
+            v, "prepare_audiobook_item", AsyncMock(return_value=selection)
+        ) as prepare_item,
+    ):
+        v.VoiceMusicHandler().handle(hi2)
+    assert prepare_item.await_args.args[1]["uri"] == "deezer://audiobook/3"
+
+
+def test_audiobook_choice_accepts_compound_german_number():
+    titles = ["Reihe 101", "Reihe 1"]
+    assert v.audiobook_choice_query("Reihe hundert eins") == "Reihe 101"
+    assert v.audiobook_choice_query("Reihe hundert drei") == "Reihe 103"
+    assert v.audiobook_choice(titles, "Reihe hundert eins") == titles[0]
+
+
 def test_audiobook_choice_accepts_spoken_number_and_title():
     titles = ["Asterix und Obelix 1", "Asterix und Obelix 2", "Bei den Affen"]
     assert v.audiobook_choice(titles, "eins") == titles[0]

@@ -722,7 +722,8 @@ def audiobook_choice_index(query, count):
 def audiobook_choice_query(query):
     """Turn a trailing spoken number into a label's numeric suffix."""
     words = list(re.finditer(r"[a-zäöüß]+", query, re.I))
-    for start in range(len(words) - 1, max(-1, len(words) - 11), -1):
+    # Longest suffix first so "hundert eins" becomes 101, not "hundert 1".
+    for start in range(max(0, len(words) - 10), len(words)):
         tail = query[words[start].start() :]
         if _NON_GERMAN_WORD.search(tail):
             break
@@ -730,30 +731,36 @@ def audiobook_choice_query(query):
         if prefix.casefold().endswith("nummer"):
             prefix = prefix[:-6].rstrip()
         if not prefix:
-            break
+            continue
         value = german_cardinal(tail)
         if value is not None:
             return f"{prefix.strip()} {value}"
     return query
 
 
-def audiobook_choice(titles, query):
-    """Resolve 'eins' or a title against the currently displayed choices."""
+def audiobook_choice_match(titles, query):
+    """Return the 0-based index of the displayed choice matching query."""
     index = audiobook_choice_index(query, len(titles))
     if index is not None and 1 <= index <= len(titles):
-        return titles[index - 1]
+        return index - 1
     requested = normalized(audiobook_choice_query(query))
     if not requested:
         return None
-    exact = [title for title in titles if normalized(title) == requested]
+    exact = [pos for pos, title in enumerate(titles) if normalized(title) == requested]
     if len(exact) == 1:
         return exact[0]
     matches = [
-        title
-        for title in titles
+        pos
+        for pos, title in enumerate(titles)
         if requested in normalized(title) or normalized(title) in requested
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+def audiobook_choice(titles, query):
+    """Resolve 'eins' or a title against the currently displayed choices."""
+    index = audiobook_choice_match(titles, query)
+    return titles[index] if index is not None else None
 
 
 def audiobook_choice_prompt(titles):
@@ -771,6 +778,31 @@ def ask_audiobook_choice(response, titles):
     response.speak(escaped)
     response.ask(escaped)
     return response.set_should_end_session(False).response
+
+
+def _audiobook_choice_labels(items):
+    """Build distinct spoken labels for up to three ambiguous audiobook items."""
+    shown = items[:3]
+    counts = {}
+    for item in shown:
+        counts[item.name] = counts.get(item.name, 0) + 1
+    used = set(counts)
+    seen = {}
+    labels = []
+    for item in shown:
+        base = item.name
+        if counts[base] > 1:
+            number = seen.get(base, 0) + 1
+            label = f"{base} ({number})"
+            while label in used:
+                number += 1
+                label = f"{base} ({number})"
+            seen[base] = number
+        else:
+            label = base
+        used.add(label)
+        labels.append(label)
+    return labels
 
 
 async def active_queue(client, player_id):
@@ -1865,25 +1897,17 @@ class VoiceMusicHandler(AbstractRequestHandler):
         pending_items = (
             session.get(AUDIOBOOK_PENDING_ITEMS_KEY) if session is not None else None
         )
-        choice = audiobook_choice(pending, query) if query.strip() else None
-        if choice is None:
+        index = audiobook_choice_match(pending, query) if query.strip() else None
+        if index is None:
             return ask_audiobook_choice(response, pending), query, None
-        try:
-            index = pending.index(choice)
-        except ValueError:
-            index = None
         if session is not None:
             session.pop(AUDIOBOOK_CHOICES_KEY, None)
             session.pop(AUDIOBOOK_PENDING_ITEMS_KEY, None)
         resolved_item = None
-        if (
-            index is not None
-            and pending_items is not None
-            and index < len(pending_items)
-        ):
+        if pending_items is not None and index < len(pending_items):
             resolved_item = pending_items[index]
         else:
-            query = choice
+            query = pending[index]
         return None, query, resolved_item
 
     def _empty_query_response(self, handler_input, response, name):
@@ -2048,17 +2072,9 @@ class VoiceMusicHandler(AbstractRequestHandler):
             for item in getattr(exc, "candidates", [])
             if getattr(item, "name", None)
         ]
-        seen = {}
-        labels = []
+        labels = _audiobook_choice_labels(candidates)
         items = []
-        title_counts = {}
-        for c in candidates[:3]:
-            title_counts[c.name] = title_counts.get(c.name, 0) + 1
         for item in candidates[:3]:
-            base = item.name
-            seen[base] = seen.get(base, 0) + 1
-            label = base if title_counts.get(base, 0) == 1 else f"{base} ({seen[base]})"
-            labels.append(label)
             authors = getattr(item, "authors", None) or []
             if isinstance(authors, str):
                 authors = [authors]
