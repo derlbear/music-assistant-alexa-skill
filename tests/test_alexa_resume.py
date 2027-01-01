@@ -1,12 +1,14 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import shared_store
 from music_assistant_client.exceptions import CannotConnect
+from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InvalidToken, MusicAssistantError
-from skill import device_mapping, ma_control
+from skill import device_mapping, ma_control, playback_requests
 from skill import voice_music as v
-from test_playback import event, invoke
+from test_playback import event, invoke, push
 
 
 @pytest.fixture
@@ -93,3 +95,53 @@ def test_resume_refused_by_music_assistant_is_not_replayed(mapped):
         response = resume()
     assert "could not resume" in response["outputSpeech"]["ssml"]
     assert not response.get("directives")
+
+
+def test_audiobook_resume_returns_new_stream_directly(mapped, client):
+    current = SimpleNamespace(
+        media_item=SimpleNamespace(media_type=MediaType.AUDIOBOOK)
+    )
+    old_url = "https://streams.example.com/music/flow/old/q/i/Echo%20Dot%201.mp3"
+    new_url = "https://streams.example.com/music/flow/new/q/i/Echo%20Dot%201.mp3"
+    shared_store.set_ma({"streamUrl": old_url, "playerId": "Echo Dot 1"})
+
+    def push_during_resume(*args):
+        assert not shared_store.claim_resume_stream("other-echo", new_url)
+        assert not shared_store.claim_resume_stream("Echo Dot 1", old_url)
+        result = push(
+            client,
+            playerId="Echo Dot 1",
+            streamUrl=new_url,
+            canSkipSpeech=True,
+        )
+        assert result.json["pageLive"] is True
+
+    with (
+        patch.object(
+            v, "prepare_resume", AsyncMock(return_value=("echo-queue", current))
+        ),
+        patch.object(v, "run_after_response", side_effect=push_during_resume),
+    ):
+        response = resume()
+    play = response["directives"][0]
+    assert play["type"] == "AudioPlayer.Play"
+    assert play["audioItem"]["stream"]["offsetInMilliseconds"] == 0
+    assert play["audioItem"]["stream"]["url"] == new_url
+    assert not shared_store.claim_resume_stream("Echo Dot 1", new_url)
+
+
+def test_late_push_after_resume_timeout_is_not_claimed():
+    handoff = shared_store.begin_resume_handoff("late-echo")
+    assert shared_store.wait_resume_stream("late-echo", handoff, timeout=0) is None
+    assert not shared_store.claim_resume_stream("late-echo", "https://example.com/new")
+
+
+def test_superseded_resume_does_not_claim_a_new_playback():
+    ticket = playback_requests.begin("superseded-echo")
+    handoff = shared_store.begin_resume_handoff("superseded-echo", ticket)
+    playback_requests.begin("superseded-echo")
+    assert not shared_store.claim_resume_stream(
+        "superseded-echo", "https://example.com/new"
+    )
+    result = shared_store.wait_resume_stream("superseded-echo", handoff, timeout=0)
+    assert result is None

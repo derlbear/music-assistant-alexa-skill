@@ -31,7 +31,8 @@
           "slots": [
             {
               "name": "query",
-              "type": "AMAZON.SearchQuery"
+              "type": "AMAZON.SearchQuery",
+              "samples": ["{query}"]
             }
           ],
           "samples": [
@@ -43,6 +44,41 @@
             "starte das hörbuch {query}",
             "spiele das hörspiel",
             "spiele das hörbuch"
+          ]
+        },
+        {
+          "name": "AudiobookSuggestionsIntent",
+          "slots": [
+            {
+              "name": "query",
+              "type": "AMAZON.SearchQuery",
+              "samples": ["{query}"]
+            }
+          ],
+          "samples": [
+            "vorschläge bitte",
+            "vorschläge",
+            "vorschläge {query}",
+            "vorschläge bitte {query}",
+            "empfiehl mir ein hörspiel {query}",
+            "empfiehl mir ein hörbuch {query}",
+            "such mir ein hörspiel aus {query}"
+          ]
+        },
+        {
+          "name": "PlayMusicDialogIntent",
+          "slots": [
+            {
+              "name": "query",
+              "type": "AMAZON.SearchQuery",
+              "samples": ["{query}"]
+            }
+          ],
+          "samples": [
+            "wähle musik",
+            "wähle musik {query}",
+            "ich möchte musik hören",
+            "ich möchte musik hören {query}"
           ]
         },
         {
@@ -88,6 +124,63 @@
         }
       ],
       "types": []
-    }
+    },
+    "dialog": {
+      "delegationStrategy": "SKILL_RESPONSE",
+      "intents": [
+        {
+          "name": "PlayAudiobookIntent",
+          "confirmationRequired": false,
+          "prompts": {},
+          "slots": [
+            {
+              "name": "query",
+              "type": "AMAZON.SearchQuery",
+              "confirmationRequired": false,
+              "elicitationRequired": true,
+              "prompts": {
+                "elicitation": "Elicit.Slot.PlayAudiobookIntent.query"
+              }
+            }
+          ]
+        },
+        {
+          "name": "PlayMusicDialogIntent",
+          "confirmationRequired": false,
+          "prompts": {},
+          "slots": [
+            {
+              "name": "query",
+              "type": "AMAZON.SearchQuery",
+              "confirmationRequired": false,
+              "elicitationRequired": true,
+              "prompts": {
+                "elicitation": "Elicit.Slot.PlayMusicDialogIntent.query"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "prompts": [
+      {
+        "id": "Elicit.Slot.PlayAudiobookIntent.query",
+        "variations": [
+          {
+            "type": "PlainText",
+            "value": "Welches Hörspiel möchtest du hören?"
+          }
+        ]
+      },
+      {
+        "id": "Elicit.Slot.PlayMusicDialogIntent.query",
+        "variations": [
+          {
+            "type": "PlainText",
+            "value": "Was möchtest du hören?"
+          }
+        ]
+      }
+    ]
   }
 }

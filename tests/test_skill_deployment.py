@@ -304,6 +304,148 @@ def test_duplicate_names_require_explicit_id(deployment):
     assert manager.state["review"]["skill"] == OTHER
 
 
+def test_skills_expose_one_stable_display_name(deployment):
+    manager, amazon = deployment
+    names = {f"locale-{index}": "Music Assistant" for index in range(11)}
+    names["en-GB"] = "Music Assistant"
+    original = amazon.request
+
+    def request(method, url, **kwargs):
+        if method == "GET" and url == API + "/v1/skills":
+            return Response(
+                {
+                    "skills": [
+                        {
+                            "skillId": SKILL,
+                            "nameByLocale": names,
+                            "stage": "development",
+                            "apis": ["custom"],
+                        }
+                    ]
+                }
+            )
+        return original(method, url, **kwargs)
+
+    amazon.request = request
+    assert manager.skills("vendor") == [
+        {"id": SKILL, "name": "Music Assistant", "names": names}
+    ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "names, expected",
+    [
+        (
+            {
+                "en-GB": "Configured name",
+                "en-US": "US name",
+                "de-DE": "German name",
+                "fr-FR": "French name",
+            },
+            "Configured name",
+        ),
+        (
+            {"fr-FR": "French name", "de-DE": "German name", "en-US": "US name"},
+            "US name",
+        ),
+        ({"fr-FR": "French name", "de-DE": "German name"}, "German name"),
+        ({}, "Unnamed skill"),
+    ],
+)
+def test_skills_display_name_is_order_independent(deployment, names, expected, reverse):
+    manager, amazon = deployment
+    names = dict(reversed(list(names.items()))) if reverse else names
+    original = amazon.request
+
+    def request(method, url, **kwargs):
+        if method == "GET" and url == API + "/v1/skills":
+            return Response(
+                {
+                    "skills": [
+                        {
+                            "skillId": SKILL,
+                            "nameByLocale": names,
+                            "stage": "development",
+                            "apis": ["custom"],
+                        }
+                    ]
+                }
+            )
+        return original(method, url, **kwargs)
+
+    amazon.request = request
+    assert manager.skills("vendor")[0]["name"] == expected
+
+
+@pytest.mark.parametrize("names", [None, ["not", "a", "dict"]])
+def test_skills_coerces_missing_or_invalid_name_map(deployment, names):
+    manager, amazon = deployment
+    original = amazon.request
+
+    def request(method, url, **kwargs):
+        if method == "GET" and url == API + "/v1/skills":
+            return Response(
+                {
+                    "skills": [
+                        {
+                            "skillId": SKILL,
+                            "nameByLocale": names,
+                            "stage": "development",
+                            "apis": ["custom"],
+                        }
+                    ]
+                }
+            )
+        return original(method, url, **kwargs)
+
+    amazon.request = request
+    assert manager.skills("vendor") == [
+        {"id": SKILL, "name": "Unnamed skill", "names": {}}
+    ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_redeploy_new_locale_inherits_name_deterministically(
+    deployment, monkeypatch, reverse
+):
+    manager, amazon = deployment
+    manifest = json.loads(amazon.files["skill-package/skill.json"])
+    pub = manifest["manifest"]["publishingInformation"]
+    pub["locales"] = {
+        "en-US": {"name": "US name"},
+        "en-GB": {"name": "My personal radio"},
+    }
+    if reverse:
+        pub["locales"] = dict(reversed(list(pub["locales"].items())))
+    amazon.files["skill-package/skill.json"] = json.dumps(manifest).encode()
+    monkeypatch.setenv("LOCALE", "es-ES")
+    manager.update(client_key=config_key())
+    deploy(manager)
+    assert manager.state["phase"] == "complete"
+    locales = json.loads(amazon.files["skill-package/skill.json"])["manifest"][
+        "publishingInformation"
+    ]["locales"]
+    assert locales["en-GB"]["name"] == "My personal radio"
+    assert locales["es-ES"]["name"] == "US name"
+
+
+def test_redeploy_without_en_us_inherits_single_existing_name(deployment, monkeypatch):
+    manager, amazon = deployment
+    manifest = json.loads(amazon.files["skill-package/skill.json"])
+    pub = manifest["manifest"]["publishingInformation"]
+    pub["locales"] = {"en-GB": pub["locales"]["en-GB"]}
+    amazon.files["skill-package/skill.json"] = json.dumps(manifest).encode()
+    monkeypatch.setenv("LOCALE", "es-ES")
+    manager.update(client_key=config_key())
+    deploy(manager)
+    assert manager.state["phase"] == "complete"
+    locales = json.loads(amazon.files["skill-package/skill.json"])["manifest"][
+        "publishingInformation"
+    ]["locales"]
+    assert locales["es-ES"]["name"] == "My personal radio"
+
+
 @pytest.mark.parametrize("stage", ["FAILED", "IN_PROGRESS"])
 def test_no_success_without_model_build(deployment, stage, monkeypatch):
     manager, amazon = deployment
@@ -867,6 +1009,27 @@ def test_package_at_root_and_bundled_invocation(deployment):
     prepared, _, invocation = configure_package(files, "skill.json", settings(), False)
     assert "interactionModels/custom/en-GB.json" in prepared
     assert invocation == "music assistant"
+
+
+def test_new_skill_keeps_localized_example_phrases(deployment, monkeypatch):
+    monkeypatch.setenv("LOCALE", "de-DE")
+    files = {
+        "skill.json": (APP_DIR / "skill.json").read_bytes(),
+        "interactionModels/custom/de-DE.json": b"{}",
+    }
+    prepared, manifest, _ = configure_package(files, "skill.json", settings(), False)
+    entry = manifest["publishingInformation"]["locales"]["de-DE"]
+    phrases = entry["examplePhrases"]
+    assert all("music assistant" in phrase for phrase in phrases)
+    assert "Alexa, öffne music assistant" in phrases
+    assert "Alexa, sag music assistant spiele audio" in phrases
+    model = json.loads(prepared["interactionModels/custom/de-DE.json"])
+    samples = next(
+        intent["samples"]
+        for intent in model["interactionModel"]["languageModel"]["intents"]
+        if intent["name"] == "PlayAudio"
+    )
+    assert "spiele audio" in samples
 
 
 def test_corrupt_uploaded_model_cannot_report_success(deployment):

@@ -8,11 +8,13 @@ import secrets
 import threading
 import time
 import unicodedata
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar, copy_context
 from xml.sax.saxutils import escape
 
 import aiohttp
 from ask_sdk_core.dispatch_components import AbstractRequestHandler
+from ask_sdk_model.dialog import ElicitSlotDirective
 from env_secrets import get_env_secret
 from music_assistant_client import MusicAssistantClient
 from music_assistant_client.exceptions import InvalidServerVersion, TransportError
@@ -46,6 +48,24 @@ _play_next_lock = threading.Lock()
 _recent_play_next = {}
 
 
+# Requests and their deferred workers must not share mutable user state.
+_route = ContextVar("ma_voice_route", default=(None, None))
+
+
+@contextmanager
+def user_route(player_id, user_id):
+    token = _route.set((player_id, user_id))
+    try:
+        yield
+    finally:
+        _route.reset(token)
+
+
+def user_args():
+    user_id = _route.get()[1]
+    return {"user": user_id} if user_id else {}
+
+
 @asynccontextmanager
 async def connection():
     server = get_env_secret("MA_API_URL")
@@ -56,6 +76,18 @@ async def connection():
         aiohttp.ClientSession() as session,
         MusicAssistantClient(server, session, token=token) as client,
     ):
+        player_id, user_id = _route.get()
+        if user_id:
+            # Older schemas do not consistently support impersonation on reads.
+            if client.server_info is None or client.server_info.schema_version < 35:
+                raise ValueError(
+                    "This Music Assistant version cannot use mapped users."
+                )
+            user = await client.auth.get_user(user_id)
+            if user is None or not user.enabled or user.user_id != user_id:
+                raise ValueError("The mapped Music Assistant user is unavailable.")
+            if user.player_filter and player_id not in user.player_filter:
+                raise ValueError("The mapped user cannot access this player.")
         yield client
 
 
@@ -81,16 +113,209 @@ _EPISODE_LABEL = re.compile(
 )
 
 
+_NUMBERED_TITLE = re.compile(r"^\s*(\d+)\s*:\s*")
+_TRAILING_EPISODE = re.compile(r"^(.+?)\s+(\d+)\s*$")
+_SERIES_CONJUNCTION = re.compile(r"\b(?:und|and)\b|&", re.I)
+
+_GERMAN_EPISODE_LABEL = re.compile(r"\b(?:folge|teil)\b", re.I)
+_GERMAN_WORD = re.compile(r"[a-zäöüß]+", re.I)
+_GERMAN_UNITS = {
+    "null": 0,
+    "ein": 1,
+    "eins": 1,
+    "eine": 1,
+    "zwei": 2,
+    "drei": 3,
+    "vier": 4,
+    "funf": 5,
+    "sechs": 6,
+    "sieben": 7,
+    "acht": 8,
+    "neun": 9,
+}
+_GERMAN_TEENS = {
+    "zehn": 10,
+    "elf": 11,
+    "zwolf": 12,
+    "dreizehn": 13,
+    "vierzehn": 14,
+    "funfzehn": 15,
+    "sechzehn": 16,
+    "siebzehn": 17,
+    "achtzehn": 18,
+    "neunzehn": 19,
+}
+_GERMAN_TENS = {
+    "zwanzig": 20,
+    "dreissig": 30,
+    "vierzig": 40,
+    "funfzig": 50,
+    "sechzig": 60,
+    "siebzig": 70,
+    "achtzig": 80,
+    "neunzig": 90,
+}
+
+
+def german_cardinal(value):
+    """Parse German cardinal number words, including Alexa's spaced compounds."""
+    key = normalized(value).replace("ue", "u").replace("oe", "o")
+    if not key:
+        return None
+
+    def under_hundred(word):
+        for numbers in (_GERMAN_UNITS, _GERMAN_TEENS, _GERMAN_TENS):
+            if word in numbers:
+                return numbers[word]
+        unit, sep, tens = word.partition("und")
+        if sep and unit in _GERMAN_UNITS and tens in _GERMAN_TENS:
+            if _GERMAN_UNITS[unit] > 0:
+                return _GERMAN_UNITS[unit] + _GERMAN_TENS[tens]
+        return None
+
+    def under_thousand(word):
+        hundreds, sep, suffix = word.partition("hundert")
+        if not sep:
+            return under_hundred(word)
+        count = _GERMAN_UNITS.get(hundreds or "ein")
+        rest = under_hundred(suffix.removeprefix("und")) if suffix else 0
+        if not count or rest is None:
+            return None
+        return count * 100 + rest
+
+    thousands, sep, suffix = key.partition("tausend")
+    if not sep:
+        return under_thousand(key)
+    count = under_thousand(thousands or "ein")
+    rest = under_thousand(suffix.removeprefix("und")) if suffix else 0
+    if not count or rest is None:
+        return None
+    return count * 1000 + rest
+
+
+def normalize_spoken_episode(query):
+    """Turn number words into digits only in episode-shaped voice requests."""
+    label = _GERMAN_EPISODE_LABEL.search(query)
+    if label:
+        # Keep any subtitle after the longest valid number-word prefix intact.
+        tail = query[label.end() :]
+        run = re.match(r"\s*[a-zäöüß]+(?:[\s-]+[a-zäöüß]+){0,9}", tail, re.I)
+        if run:
+            words = list(_GERMAN_WORD.finditer(run.group()))
+            for word in reversed(words):
+                value = german_cardinal(tail[: word.end()])
+                if value is not None:
+                    prefix = query[: label.end()]
+                    # Alexa sometimes inserts a second article before a series.
+                    prefix = re.sub(
+                        r"^(?:der|die|das)\s+(?=(?:der|die|das)\b)",
+                        "",
+                        prefix,
+                        flags=re.I,
+                    )
+                    return f"{prefix} {value}{tail[word.end() :]}"
+        return query
+
+    # Without a label, only convert a suffix preceded by a series name.
+    # This leaves standalone number-word titles and titles like "Die drei" intact.
+    run = re.search(r"[a-zäöüß]+(?:[\s-]+[a-zäöüß]+){0,9}\s*$", query, re.I)
+    if run:
+        for word in _GERMAN_WORD.finditer(run.group()):
+            start = run.start() + word.start()
+            prefix = query[:start].rstrip()
+            if not prefix or prefix.casefold() in {"der", "die", "das", "ein", "eine"}:
+                continue
+            value = german_cardinal(query[start:])
+            if value is not None:
+                return f"{prefix} {value}"
+    return query
+
+
+def series_key(value):
+    return normalized(_SERIES_CONJUNCTION.sub(" ", value))
+
+
 def audiobook_parts(name):
     """Return the normalized series, episode number and title."""
+    prefix = _NUMBERED_TITLE.match(name)
+    if prefix:
+        return "", int(prefix.group(1)), normalized(name[prefix.end() :])
     match = _EPISODE_LABEL.search(name)
     if match is None:
         return "", None, normalized(name)
     return (
-        normalized(name[: match.start()]),
+        series_key(name[: match.start()]),
         int(match.group(1)),
         normalized(name[match.end() :]),
     )
+
+
+def audiobook_request_parts(query):
+    """Also accept a spoken series followed directly by an episode number."""
+    query = normalize_spoken_episode(query)
+    series, episode, title = audiobook_parts(query)
+    if episode is None and (match := _TRAILING_EPISODE.match(query)):
+        return series_key(match.group(1)), int(match.group(2)), ""
+    return series, episode, title
+
+
+def audiobook_author_keys(item):
+    authors = getattr(item, "authors", None) or []
+    if isinstance(authors, str):
+        authors = [authors]
+    names = (
+        entry if isinstance(entry, str) else getattr(entry, "name", "")
+        for entry in authors
+    )
+    return {
+        series_key(part)
+        for name in names
+        if name
+        for part in re.split(r"\s*/\s*", name)
+        if part
+    }
+
+
+def audiobook_search_tokens(value):
+    """Return spoken title/author words used for safe cross-field matching."""
+    return {
+        normalized(word)
+        for word in re.findall(r"[^\W_]+", value, re.UNICODE)
+        if normalized(word)
+    }
+
+
+def audiobook_matches_author_and_title(item, query):
+    """Match a query such as Was ist was Eulen across author and title."""
+    requested = audiobook_search_tokens(query)
+    if not requested:
+        return False
+    values = [getattr(item, "name", "")]
+    authors = getattr(item, "authors", None) or []
+    if isinstance(authors, str):
+        authors = [authors]
+    values.extend(
+        entry if isinstance(entry, str) else getattr(entry, "name", "")
+        for entry in authors
+    )
+    available = set().union(*(audiobook_search_tokens(value) for value in values))
+    return requested <= available
+
+
+def compact_episode_query(query):
+    """Build the provider-friendly series + number query used by MA search."""
+    match = _EPISODE_LABEL.search(query)
+    if match is not None:
+        prefix = query[: match.start()].strip()
+        if not prefix:
+            return None
+        raw = f"{prefix} {match.group(1)} {query[match.end() :]}"
+    elif _TRAILING_EPISODE.match(query):
+        raw = query
+    else:
+        return None
+    compact = " ".join(_SERIES_CONJUNCTION.sub(" ", raw).split())
+    return compact if compact.casefold() != query.casefold() else None
 
 
 def shuffle(items):
@@ -116,8 +341,8 @@ def choose_playlist(items, query):
 
 def title_and_artist(query):
     # SearchQuery cannot share an Alexa sample with another slot. Keep the
-    # unrestricted query and interpret its final "by artist" qualifier here.
-    matches = list(re.finditer(r"\s+by\s+", query, re.IGNORECASE))
+    # unrestricted query and interpret its final "by/von artist" qualifier here.
+    matches = list(re.finditer(r"\s+(?:by|von)\s+", query, re.IGNORECASE))
     if matches:
         match = matches[-1]
         title, artist = query[: match.start()].strip(), query[match.end() :].strip()
@@ -135,14 +360,28 @@ def artist_matches(item, requested):
     )
 
 
+class AudiobookNotFound(ValueError):
+    """No available audiobook matched the requested title."""
+
+
+class AudiobookAmbiguous(ValueError):
+    """More than one available audiobook matched equally well."""
+
+    def __init__(self, message, candidates=()):
+        super().__init__(message)
+        self.candidates = list(candidates)
+
+
 def select_audiobook(candidates, query, *, aliases=()):
-    """Pick one audiobook by exact title or series/episode, never by fuzzy guess."""
+    """Prefer exact titles, scoped series/episode matches, then substrings."""
     requested = normalized(query)
-    series, episode, title = audiobook_parts(query)
+    series, episode, title = audiobook_request_parts(query)
     qualifier = series + title
     names = [(item, item.name) for item in candidates] + list(aliases)
     parsed = [(item, *audiobook_parts(name)) for item, name in names]
-    tiers = [[item for item, name in names if normalized(name) == requested]]
+    tiers = [
+        [item for item, name in names if requested and normalized(name) == requested]
+    ]
     if qualifier:
         eligible = [
             (item, item_series, item_title)
@@ -163,6 +402,32 @@ def select_audiobook(candidates, query, *, aliases=()):
             tiers.append(
                 [item for item, item_series, _ in eligible if qualifier == item_series]
             )
+        if episode is not None and series:
+            tiers.append(
+                [
+                    item
+                    for item, _, item_title in eligible
+                    if series in audiobook_author_keys(item)
+                    and (not title or title in item_title)
+                ]
+            )
+        tiers.append(
+            [
+                item
+                for item, item_series, item_title in eligible
+                if qualifier in item_series + item_title
+            ]
+        )
+        # Deezer stores series/brand in authors and the episode title in
+        # name. Match all spoken words across both fields, but keep this
+        # token-based so multi-word queries can span author and title fields.
+        tiers.append(
+            [
+                item
+                for item in candidates
+                if audiobook_matches_author_and_title(item, query)
+            ]
+        )
     elif episode is not None:
         tiers.append(
             [item for item, _, item_episode, _ in parsed if episode == item_episode]
@@ -172,35 +437,193 @@ def select_audiobook(candidates, query, *, aliases=()):
         if len(matches) == 1:
             return next(iter(matches.values()))
         if len(matches) > 1:
-            raise ValueError(
-                "I found more than one audiobook for that title. Please be more specific."
+            raise AudiobookAmbiguous(
+                "I found more than one audiobook for that title. Please be more specific.",
+                candidates=list(matches.values()),
             )
-    raise ValueError("I could not find that audiobook.")
+    raise AudiobookNotFound("I could not find that audiobook.")
+
+
+SUGGESTION_QUERIES = {
+    "vorschläge",
+    "vorschläge bitte",
+    "empfiehl mir ein hörspiel",
+    "empfiehl mir ein hörbuch",
+    "such mir ein hörspiel aus",
+}
+
+
+def is_audiobook_suggestion_query(query):
+    return normalized(query) in {normalized(item) for item in SUGGESTION_QUERIES}
+
+
+async def audiobook_suggestions(client):
+    """Return up to three mapped-user audiobook suggestions.
+
+    Recently played audiobooks are preferred, then the mapped user's library
+    fills the list. This keeps suggestions personal without requiring a new
+    recommendation provider or sharing data between Echo users.
+    """
+    args = user_args()
+    recent = []
+    try:
+        recent = await client.music.recently_played(
+            limit=50,
+            media_types=[MediaType.AUDIOBOOK],
+            fully_played_only=False,
+            **({"userid": _route.get()[1]} if user_args() else {}),
+        )
+    except Exception:
+        logger.info("Audiobook suggestions have no readable history", exc_info=True)
+
+    library = await client.music.get_library_audiobooks(limit=500, **args)
+    candidates, _ = group_audiobooks(
+        [item for item in library if getattr(item, "available", True)]
+    )
+    by_key = {normalized(item.name): item.name for item in candidates if item.name}
+    titles = []
+    for item in recent:
+        name = getattr(item, "name", None)
+        key = normalized(name or "")
+        if key in by_key and by_key[key] not in titles:
+            titles.append(by_key[key])
+    remaining = [name for key, name in by_key.items() if name not in titles]
+    shuffle(remaining)
+    titles.extend(remaining)
+    logger.info(
+        "Audiobook suggestions user=%s candidates=%d",
+        args.get("user", "authenticated user"),
+        len(titles),
+    )
+    return titles[:3]
 
 
 async def find_audiobook(client, query):
-    """Search the full catalogue plus the library, deduplicating shared items."""
-    # Without a background listener, the client reads each reply directly.
-    library = await client.music.get_library_audiobooks(search=query, limit=25)
-    requested = normalized(query)
-    exact_library = [
-        item
-        for item in library
-        if getattr(item, "available", True) and normalized(item.name) == requested
-    ]
-    # Reserve time inside Alexa's response deadline when a fallback is available.
+    """Search the catalogue and mapped user's library, with a paged fallback."""
+    args = user_args()
+    user = args.get("user", "authenticated user")
+    logger.info("Audiobook search query=%r user=%s", query, user)
+    search_query = normalize_spoken_episode(query)
+    if search_query != query:
+        logger.info(
+            "Audiobook normalized query=%r to=%r user=%s", query, search_query, user
+        )
     try:
-        async with asyncio.timeout(2 if exact_library else None):
-            catalogue = await client.music.search(
-                query, media_types=[MediaType.AUDIOBOOK], limit=25, library_only=False
+        # Without a background listener, the client reads each reply directly.
+        library = await client.music.get_library_audiobooks(
+            search=search_query, limit=25, **args
+        )
+        logger.info(
+            "Audiobook library query=%r user=%s hits=%d",
+            search_query,
+            user,
+            len(library),
+        )
+        requested = {normalized(query), normalized(search_query)}
+        exact_library = [
+            item
+            for item in library
+            if getattr(item, "available", True) and normalized(item.name) in requested
+        ]
+        # Reserve time inside Alexa's response deadline when a fallback is available.
+        try:
+            async with asyncio.timeout(2 if exact_library else None):
+                catalogue = await client.music.search(
+                    search_query,
+                    media_types=[MediaType.AUDIOBOOK],
+                    limit=25,
+                    library_only=False,
+                    **args,
+                )
+        except TimeoutError:
+            candidates, _ = group_audiobooks(exact_library)
+            if len(candidates) != 1:
+                raise
+            logger.info(
+                "Audiobook catalogue timed out query=%r user=%s; selected=%r",
+                query,
+                user,
+                candidates[0].name,
             )
-    except TimeoutError:
-        candidates, _ = group_audiobooks(exact_library)
-        if len(candidates) == 1:
             return candidates[0]
+        logger.info(
+            "Audiobook catalogue query=%r user=%s hits=%d",
+            search_query,
+            user,
+            len(catalogue.audiobooks),
+        )
+        items = [*library, *catalogue.audiobooks]
+        candidates, aliases = group_audiobooks(items)
+        logger.info("Audiobook search deduplicated candidates=%d", len(candidates))
+        try:
+            chosen = select_audiobook(candidates, query, aliases=aliases)
+        except AudiobookNotFound:
+            alternates = [compact_episode_query(search_query)]
+            # A title may itself end in a number word. If a label-less
+            # interpretation fails, retry the original spoken title unchanged.
+            if search_query != query and not _GERMAN_EPISODE_LABEL.search(query):
+                alternates.append(query)
+            for alternate_query in dict.fromkeys(filter(None, alternates)):
+                alternate = await client.music.search(
+                    alternate_query,
+                    media_types=[MediaType.AUDIOBOOK],
+                    limit=25,
+                    library_only=False,
+                    **args,
+                )
+                logger.info(
+                    "Audiobook alternate query=%r user=%s hits=%d",
+                    alternate_query,
+                    user,
+                    len(alternate.audiobooks),
+                )
+                items.extend(alternate.audiobooks)
+                candidates, aliases = group_audiobooks(items)
+                try:
+                    chosen = select_audiobook(candidates, query, aliases=aliases)
+                except AudiobookNotFound:
+                    pass
+                else:
+                    logger.info(
+                        "Audiobook selected query=%r user=%s title=%r",
+                        query,
+                        user,
+                        chosen.name,
+                    )
+                    return chosen
+            # Some providers/server filters do not return numbered or partial
+            # titles. Scan at most 500 library items, within the caller's deadline.
+            scanned = 0
+            for offset in range(0, 500, 100):
+                page = await client.music.get_library_audiobooks(
+                    limit=100, offset=offset, order_by="sort_name", **args
+                )
+                scanned += len(page)
+                items.extend(page)
+                if len(page) < 100:
+                    break
+            logger.info(
+                "Audiobook fallback query=%r user=%s scanned=%d", query, user, scanned
+            )
+            candidates, aliases = group_audiobooks(items)
+            chosen = select_audiobook(candidates, query, aliases=aliases)
+        logger.info(
+            "Audiobook selected query=%r user=%s title=%r", query, user, chosen.name
+        )
+        return chosen
+    except (Exception, asyncio.CancelledError) as exc:
+        logger.warning(
+            "Audiobook search failed query=%r user=%s error=%s",
+            query,
+            user,
+            type(exc).__name__,
+        )
         raise
-    candidates, aliases = group_audiobooks([*library, *catalogue.audiobooks])
-    return select_audiobook(candidates, query, aliases=aliases)
+
+
+async def _suggestion_titles():
+    async with connection() as client:
+        return await audiobook_suggestions(client)
 
 
 def group_audiobooks(items):
@@ -249,7 +672,7 @@ async def find_music(client, query, kind):
     candidates = []
     for search in searches:
         results = await client.music.search(
-            search, media_types=[MediaType(kind)], limit=25
+            search, media_types=[MediaType(kind)], limit=25, **user_args()
         )
         items = getattr(
             results, {"track": "tracks", "artist": "artists", "album": "albums"}[kind]
@@ -283,6 +706,203 @@ async def find_music(client, query, kind):
     )
 
 
+# The German music dialogue is deliberately distinct from PlayAudio (the MA
+# provider's internal start command) and the existing audiobook dialogue.
+FREE_MUSIC_INTENT = "PlayMusicDialogIntent"
+AUDIOBOOK_CHOICES_KEY = "pending_audiobook_choices"
+_AUDIOBOOK_CHOICE_WORDS = {
+    "ein": 1,
+    "eins": 1,
+    "erste": 1,
+    "erstes": 1,
+    "ersten": 1,
+    "zwei": 2,
+    "zweite": 2,
+    "zweiten": 2,
+    "drei": 3,
+    "dritte": 3,
+    "dritten": 3,
+}
+
+
+def audiobook_choice_index(query, count):
+    """Resolve a spoken ordinal/cardinal choice within the displayed list."""
+    key = normalized(query).removeprefix("nummer")
+    if key.isdigit():
+        index = int(key)
+    else:
+        index = _AUDIOBOOK_CHOICE_WORDS.get(key)
+    return index if index is not None and 1 <= index <= count else None
+
+
+def audiobook_choice(titles, query):
+    """Resolve 'eins' or a title against the currently displayed choices."""
+    index = audiobook_choice_index(query, len(titles))
+    if index is not None:
+        return titles[index - 1]
+    requested = normalized(query)
+    matches = [
+        title
+        for title in titles
+        if requested
+        and (requested in normalized(title) or normalized(title) in requested)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def audiobook_choice_prompt(titles):
+    shown = titles[:3]
+    return (
+        "Ich habe mehrere Hörspiele gefunden: "
+        + ", ".join(shown)
+        + ". Welches Hörspiel möchtest du hören?"
+    )
+
+
+def ask_audiobook_choice(response, titles):
+    prompt = audiobook_choice_prompt(titles)
+    response.speak(prompt)
+    response.ask(prompt)
+    # Keep the follow-up in the audiobook query slot so Alexa routes the answer back here.
+    response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
+    return response.set_should_end_session(False).response
+
+
+GENRE_ALIASES = {
+    "pop": "pop",
+    "popmusik": "pop",
+    "rock": "rock",
+    "rockmusik": "rock",
+    "hiphop": "hip hop",
+    "rap": "rap",
+    "jazz": "jazz",
+    "jazzmusik": "jazz",
+    "schlager": "schlager",
+    "klassik": "klassik",
+    "klassischemusik": "klassik",
+    "dance": "dance",
+    "elektro": "electro",
+    "techno": "techno",
+    "metal": "metal",
+    "kindermusik": "kindermusik",
+}
+
+
+def free_music_request(query):
+    """Recognize optional qualifiers while leaving ordinary song titles intact."""
+    query = query.strip()
+    key = normalized(query)
+    if key in {"meinelieblingslieder", "meinefavoriten", "lieblingsmusik"}:
+        return "favorites", ""
+    if key in GENRE_ALIASES:
+        return "genre", GENRE_ALIASES[key]
+    prefixes = (
+        ("meine playlist ", "saved_playlist"),
+        ("meine wiedergabeliste ", "saved_playlist"),
+        ("playlist ", "playlist"),
+        ("wiedergabeliste ", "playlist"),
+        ("genre ", "genre"),
+        ("musik von ", "artist"),
+        ("lieder von ", "artist"),
+        ("interpret ", "artist"),
+        ("künstler ", "artist"),
+        ("album ", "album"),
+        ("lied ", "track"),
+        ("song ", "track"),
+    )
+    for prefix, kind in prefixes:
+        if query.casefold().startswith(prefix):
+            return kind, query[len(prefix) :].strip()
+    if re.search(r"\s+von\s+", query, re.I):
+        return "track", query
+    return "free", query
+
+
+def genre_matches(name, genre):
+    words = re.findall(r"[^\W_]+", name.casefold())
+    key = normalized(genre)
+    return any(
+        normalized(" ".join(words[index : index + size])) in {key, key + "musik"}
+        for index in range(len(words))
+        for size in (1, 2)
+    )
+
+
+async def find_free_music(client, query, kind):
+    """Use one user-scoped catalogue search; don't confuse a genre with a song."""
+    if not query.strip():
+        raise ValueError("Keine Musiksuche angegeben.")
+    if kind == "saved_playlist":
+        items = await client.music.get_library_playlists(
+            search=query, limit=25, **user_args()
+        )
+        return "playlist", choose_playlist(
+            [item for item in items if getattr(item, "available", True)], query
+        )
+    if kind in {"track", "album", "artist"}:
+        return kind, await find_music(client, query, kind)
+
+    kinds = (
+        ("playlist",)
+        if kind in {"playlist", "genre"}
+        else ("track", "artist", "album", "playlist")
+    )
+    results = await client.music.search(
+        query,
+        media_types=[MediaType(value) for value in kinds],
+        limit=25,
+        **user_args(),
+    )
+    result_fields = {
+        "track": "tracks",
+        "artist": "artists",
+        "album": "albums",
+        "playlist": "playlists",
+    }
+    matches = [
+        (value, item)
+        for value in kinds
+        for item in getattr(results, result_fields[value], [])
+        if getattr(item, "available", True)
+    ]
+    if kind == "genre":
+        relevant = [match for match in matches if genre_matches(match[1].name, query)]
+        if relevant:
+            return min(
+                relevant,
+                key=lambda match: (
+                    not normalized(match[1].name).startswith(normalized(query))
+                ),
+            )
+        raise ValueError("Keine passende Genre-Playlist gefunden.")
+
+    key = normalized(query)
+    exact = [
+        (value, item)
+        for value, item in matches
+        if normalized(item.name) == key
+        or (value == "track" and normalized(base_title(item.name)) == key)
+    ]
+    # Duplicate releases/providers of the same recording are not different
+    # interpretations. Different artists or media types are.
+    identities = {
+        (
+            value,
+            normalized(base_title(item.name)),
+            normalized(artist_names(item)),
+        )
+        for value, item in exact
+    }
+    if len(identities) == 1:
+        # Prefer the literal title over a remastered/remixed suffix.
+        return min(exact, key=lambda match: normalized(match[1].name) != key)
+    if exact:
+        raise ValueError("Mehrere passende Musiktitel gefunden.")
+    if kind == "playlist":
+        return "playlist", choose_playlist([item for _, item in matches], query)
+    raise ValueError("Keine eindeutige Musik gefunden.")
+
+
 async def active_queue(client, player_id):
     queue = await client.player_queues.get_active_queue(player_id)
     if queue is None:
@@ -301,9 +921,22 @@ def artist_names(item):
     return ", ".join(name for name in names if name)
 
 
-def announce(kind, item):
+def is_german(locale):
+    return isinstance(locale, str) and locale.lower().startswith("de-")
+
+
+def announce(kind, item, locale=None):
     """Say what was found, so a different match than intended is noticed right away."""
     artists = artist_names(item)
+    if is_german(locale):
+        by = " von " + artists if artists else ""
+        return {
+            "track": "Ich spiele " + item.name + by,
+            "album": "Ich spiele das Album " + item.name + by,
+            "artist": "Ich spiele Musik von " + item.name,
+            "playlist": "Ich spiele die Playlist " + item.name,
+            "audiobook": "Ich spiele " + item.name + by,
+        }[kind] + "."
     by = " by " + artists if artists else ""
     return {
         "track": "Playing " + item.name + by,
@@ -314,10 +947,31 @@ def announce(kind, item):
     }[kind] + "."
 
 
-async def prepare_music(player_id, query="", kind="track", recommended=False):
+def first_audiobook_chapter(item):
+    """Use the first known chapter number; MA numbers ordinary chapters from 1."""
+    chapters = getattr(getattr(item, "metadata", None), "chapters", None) or []
+    valid = [
+        chapter
+        for chapter in chapters
+        if isinstance(getattr(chapter, "position", None), int)
+        and isinstance(getattr(chapter, "start", None), (int, float))
+    ]
+    if valid:
+        return str(min(valid, key=lambda chapter: chapter.start).position)
+    # Search results may omit chapters; the server resolves the full book
+    # during play_media. Older servers support chapter selection via start_item.
+    return "1"
+
+
+async def prepare_music(
+    player_id, query="", kind="track", recommended=False, locale=None
+):
     """Resolve without changing playback, while Alexa can report search errors."""
     async with connection() as client:
         queue = await active_queue(client, player_id)
+        free_dialog = kind == "free"
+        if free_dialog:
+            kind, query = free_music_request(query)
         if recommended:
             media, label = await recommended_seed(client)
             name = label or "your music"
@@ -327,11 +981,17 @@ async def prepare_music(player_id, query="", kind="track", recommended=False):
         elif kind == "favorites":
             media = await favorite_tracks(client)
             name = "your favorites"
-            announcement = "Playing your favorites."
+            announcement = (
+                "Ich spiele deine Lieblingslieder."
+                if is_german(locale)
+                else "Playing your favorites."
+            )
         else:
-            if kind == "playlist":
+            if free_dialog:
+                kind, item = await find_free_music(client, query, kind)
+            elif kind == "playlist":
                 playlists = await client.music.get_library_playlists(
-                    search=query, limit=20
+                    search=query, limit=20, **user_args()
                 )
                 item = choose_playlist(
                     [item for item in playlists if getattr(item, "available", True)],
@@ -341,8 +1001,8 @@ async def prepare_music(player_id, query="", kind="track", recommended=False):
                 item = await find_music(client, query, kind)
             name = item.name
             media = item.uri
-            announcement = announce(kind, item)
-            if kind == "artist":
+            announcement = announce(kind, item, locale)
+            if kind == "artist" and not user_args():
                 tracks = await client.music.get_artist_tracks(
                     item.item_id, item.provider
                 )
@@ -358,11 +1018,31 @@ async def prepare_music(player_id, query="", kind="track", recommended=False):
             "announcement": announcement,
             "radio": recommended or kind == "track",
             "recommended": recommended,
+            "start_from_beginning": kind == "audiobook",
+            "first_chapter": (
+                first_audiobook_chapter(item) if kind == "audiobook" else None
+            ),
         }
 
 
-async def play_without_radio(client, queue_id, media, option):
-    # Explicit False prevents inherited shuffle on finite selections.
+async def play_without_radio(
+    client, queue_id, media, option, *, start_from_beginning=False, first_chapter=None
+):
+    """Use only the play_media arguments supported by the negotiated MA schema."""
+    schema = getattr(getattr(client, "server_info", None), "schema_version", 0)
+    args = {}
+    if schema >= 51:
+        # Explicit False prevents inherited shuffle on finite selections.
+        args["shuffle"] = False
+    if start_from_beginning:
+        if schema >= 102:
+            # Added in server schema 102; the pinned client's raw command
+            # accepts require_schema and forwards the supported server field.
+            args.update(start_position=0, require_schema=102)
+        else:
+            # Older servers interpret start_item for audiobooks as the chapter
+            # number. Unlike a seek(0), this overrides the saved bookmark.
+            args["start_item"] = first_chapter or "1"
     await playback_requests.write(
         client.send_command,
         "player_queues/play_media",
@@ -370,7 +1050,8 @@ async def play_without_radio(client, queue_id, media, option):
         media=media,
         option=option,
         radio_mode=False,
-        shuffle=False,
+        **args,
+        **user_args(),
     )
 
 
@@ -382,6 +1063,7 @@ async def start_mix(client, queue_id, seed):
         seed,
         option=QueueOption.REPLACE_NEXT,
         radio_mode=True,
+        **user_args(),
     )
 
 
@@ -389,7 +1071,14 @@ async def play_music_selection(selection):
     """Start already resolved music without repeating the search."""
     queue_id, media = selection["queue_id"], selection["media"]
     async with connection() as client:
-        await play_without_radio(client, queue_id, media, QueueOption.REPLACE)
+        await play_without_radio(
+            client,
+            queue_id,
+            media,
+            QueueOption.REPLACE,
+            start_from_beginning=selection.get("start_from_beginning", False),
+            first_chapter=selection.get("first_chapter"),
+        )
         if not selection["radio"]:
             return
         # A dynamic mix can choose any of its tracks first, even with a
@@ -424,13 +1113,15 @@ async def play_next(player_id, query):
             raise ValueError("Nothing is playing. Ask me to play the song instead.")
         track = await find_music(client, query, "track")
         await client.player_queues.play_media(
-            queue.queue_id, track.uri, option=QueueOption.NEXT
+            queue.queue_id, track.uri, option=QueueOption.NEXT, **user_args()
         )
         return track.name
 
 
 async def favorite_tracks(client):
-    tracks = await client.music.get_library_tracks(favorite=True, limit=500)
+    tracks = await client.music.get_library_tracks(
+        favorite=True, limit=500, **user_args()
+    )
     uris = [track.uri for track in tracks if getattr(track, "available", True)]
     if not uris:
         raise ValueError(
@@ -475,6 +1166,11 @@ async def plan_song_change(player_id, collection, add):
     it answers, which can outlast Alexa's response deadline, so the change itself
     runs after the response.
     """
+    if user_args():
+        # Client 1.6.0 exposes no impersonation for these mutations.
+        raise ValueError(
+            "Please manage favorites and library changes in Music Assistant."
+        )
     async with connection() as client:
         queue = await active_queue(client, player_id)
         track = getattr(getattr(queue, "current_item", None), "media_item", None)
@@ -519,7 +1215,7 @@ async def library_tracks(client):
     """Random available favorites, or else random library tracks."""
     for favorite in (True, None):
         tracks = await client.music.get_library_tracks(
-            favorite=favorite, limit=50, order_by="random"
+            favorite=favorite, limit=50, order_by="random", **user_args()
         )
         tracks = [track for track in tracks if getattr(track, "available", True)]
         if tracks:
@@ -595,7 +1291,8 @@ def song_label(name, artists):
 
 async def recommended_seed(client):
     """Uniform choice from all unique playable recommendation songs: (uri, label)."""
-    rows = await client.music.recommendations()
+    # Recommendations do not accept a user; use the filtered library instead.
+    rows = [] if user_args() else await client.music.recommendations()
     tracks = []
     # Without a background listener this short-lived MA client receives each
     # reply inline. Concurrent commands would read the same WebSocket at once.
@@ -698,7 +1395,9 @@ async def saved_stations(client):
     stations = []
     offset = 0
     while True:
-        page = await client.music.get_library_radios(limit=500, offset=offset)
+        page = await client.music.get_library_radios(
+            limit=500, offset=offset, **user_args()
+        )
         stations.extend(item for item in page if getattr(item, "available", True))
         if len(page) < 500:
             break
@@ -754,6 +1453,7 @@ async def station_for(client, stations, action, query, current, queue):
             media_types=[MediaType.RADIO],
             queue_id=queue.queue_id,
             fully_played_only=False,
+            **({"userid": _route.get()[1]} if user_args() else {}),
         )
         selected = next(
             (
@@ -1023,6 +1723,7 @@ MUSIC_INTENTS = {
     "PlayArtistIntent": "artist",
     "PlayAlbumIntent": "album",
     "PlayAudiobookIntent": "audiobook",
+    FREE_MUSIC_INTENT: "free",
 }
 INFO_INTENTS = {
     "WhatsPlayingIntent": "current",
@@ -1057,6 +1758,7 @@ HANDLED_INTENTS = (
         "PlayFavoritesIntent",
         "PlayNextIntent",
         "ResumeMusicIntent",
+        "AudiobookSuggestionsIntent",
     }
 )
 
@@ -1092,7 +1794,7 @@ MA_UNREACHABLE = (
 )
 
 
-def resume_for_alexa(response, player):
+def resume_for_alexa(response, player, supports_apl=False):
     """Alexa's own resume: continue the MA queue silently, with a fresh stream.
 
     The stream the Echo had before may be gone after a break, and MA's play button for
@@ -1100,7 +1802,7 @@ def resume_for_alexa(response, player):
     None when MA can't be reached, so the caller can replay the stored stream instead.
     """
     try:
-        queue_id, _current = run_now(
+        queue_id, current = run_now(
             lambda: prepare_resume(player, refuse_playing=False), 5
         )
     except ValueError as exc:
@@ -1113,12 +1815,43 @@ def resume_for_alexa(response, player):
         return say(
             response, "I could not resume your music right now. Please try again."
         )
+    from . import util
+
+    media = getattr(current, "media_item", None)
+    if getattr(media, "media_type", None) == MediaType.AUDIOBOOK and not (
+        supports_apl and util.apl_enabled()
+    ):
+        return resume_native_audiobook(response, player, queue_id)
     run_after_response(
         player,
         "voice-playback",
         playback_requests.begin(player),
         lambda: resume_queue(queue_id),
     )
+    return response.set_should_end_session(True).response
+
+
+def resume_native_audiobook(response, player, queue_id):
+    """Use a fresh MA push directly in the resume response, without a second skill call."""
+    import shared_store
+
+    from . import util
+
+    ticket = playback_requests.begin(player)
+    handoff = shared_store.begin_resume_handoff(player, ticket)
+    try:
+        run_after_response(
+            player, "voice-playback", ticket, lambda: resume_queue(queue_id)
+        )
+        url = shared_store.wait_resume_stream(player, handoff, timeout=2.0)
+    finally:
+        shared_store.cancel_resume_handoff(player, handoff)
+    if url and playback_requests.current(ticket):
+        logger.info("Using fresh stream in native audiobook resume for %s", player)
+        return util.play(
+            url=url, offset=0, text=None, response_builder=response, validate=False
+        )
+    # A slow push is no longer claimed and MA invokes the usual PlayAudio intent.
     return response.set_should_end_session(True).response
 
 
@@ -1167,7 +1900,8 @@ def run_after_response(player, name, ticket, work):
         except Exception:
             logger.exception("Background %s failed for %s", name, player)
 
-    threading.Thread(target=run, name=name, daemon=True).start()
+    context = copy_context()
+    threading.Thread(target=lambda: context.run(run), name=name, daemon=True).start()
 
 
 class VoiceMusicHandler(AbstractRequestHandler):
@@ -1181,18 +1915,66 @@ class VoiceMusicHandler(AbstractRequestHandler):
         slot = (handler_input.request_envelope.request.intent.slots or {}).get("query")
         query = getattr(slot, "value", "") or ""
         device_id = handler_input.request_envelope.context.system.device.device_id
-        player = device_mapping.get_player_for_device(device_id)
+        player, user_id = device_mapping.get_route(device_id)
         response = handler_input.response_builder
         if not player:
+            german_dialog = name in {
+                "PlayAudiobookIntent",
+                "AudiobookSuggestionsIntent",
+                FREE_MUSIC_INTENT,
+            } and is_german(
+                getattr(handler_input.request_envelope.request, "locale", None)
+            )
+            if german_dialog:
+                return say(
+                    response, "Bitte ordne diesem Echo zuerst ein Wiedergabegerät zu."
+                )
             return say(
                 response,
                 "Please map this Echo to its player in the bridge devices page first.",
             )
+        with user_route(player, user_id):
+            return self._dispatch(handler_input, response, player, name, query)
+
+    def _dispatch(self, handler_input, response, player, name, query):
+        if name in {"PlayAudiobookIntent", "AudiobookSuggestionsIntent"}:
+            session = getattr(
+                getattr(handler_input, "attributes_manager", None),
+                "session_attributes",
+                None,
+            )
+            pending = (
+                session.get(AUDIOBOOK_CHOICES_KEY) if session is not None else None
+            )
+            if pending is not None:
+                choice = audiobook_choice(pending, query) if query.strip() else None
+                if choice is None:
+                    return ask_audiobook_choice(response, pending)
+                session.pop(AUDIOBOOK_CHOICES_KEY, None)
+                query = choice
+                name = "PlayAudiobookIntent"
+            elif name == "AudiobookSuggestionsIntent" or is_audiobook_suggestion_query(
+                query
+            ):
+                return self._suggest_audiobooks(response, player, handler_input)
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():
-            if name == "PlayAudiobookIntent":
-                return say(response, "Please say an audiobook or audio drama name.")
+            if name in {"PlayAudiobookIntent", FREE_MUSIC_INTENT}:
+                if is_german(
+                    getattr(handler_input.request_envelope.request, "locale", None)
+                ):
+                    prompt = (
+                        "Was möchtest du hören?"
+                        if name == FREE_MUSIC_INTENT
+                        else "Welches Hörspiel möchtest du hören?"
+                    )
+                    response.speak(prompt)
+                    response.ask(prompt)
+                    response.add_directive(ElicitSlotDirective(slot_to_elicit="query"))
+                    return response.set_should_end_session(False).response
+                if name == "PlayAudiobookIntent":
+                    return say(response, "Please say an audiobook or audio drama name.")
             return say(response, "Please say a song, artist, album or playlist name.")
         if name == "PlayNextIntent":
             return self._play_next(response, player, handler_input, query)
@@ -1204,7 +1986,27 @@ class VoiceMusicHandler(AbstractRequestHandler):
             return self._resume(response, player)
         if name == "PlaySimilarIntent":
             return self._similar(response, player)
-        return self._play_music(response, player, name, query)
+        locale = getattr(handler_input.request_envelope.request, "locale", None)
+        return self._play_music(
+            response, player, name, query, locale=locale, handler_input=handler_input
+        )
+
+    def _suggest_audiobooks(self, response, player, handler_input):
+        try:
+            titles = run_now(lambda: _suggestion_titles(), 5)
+        except Exception:
+            logger.exception("Audiobook suggestions failed")
+            return say(response, "Ich konnte gerade keine Hörspiel-Vorschläge finden.")
+        if not titles:
+            return say(response, "Ich habe noch keine passenden Hörspiel-Vorschläge.")
+        session = getattr(
+            getattr(handler_input, "attributes_manager", None),
+            "session_attributes",
+            None,
+        )
+        if session is not None:
+            session[AUDIOBOOK_CHOICES_KEY] = titles
+        return ask_audiobook_choice(response, titles)
 
     def _start_radio(self, response, player, name, query):
         try:
@@ -1316,7 +2118,12 @@ class VoiceMusicHandler(AbstractRequestHandler):
             lambda: play_similar(player),
         )
 
-    def _play_music(self, response, player, name, query):
+    def _play_music(
+        self, response, player, name, query, locale=None, handler_input=None
+    ):
+        german_book = name == "PlayAudiobookIntent" and is_german(locale)
+        german_music = name == FREE_MUSIC_INTENT and is_german(locale)
+        locale_args = {"locale": locale} if german_book or german_music else {}
         try:
             selection = run_now(
                 lambda: prepare_music(
@@ -1326,18 +2133,64 @@ class VoiceMusicHandler(AbstractRequestHandler):
                     if name == "PlayFavoritesIntent"
                     else MUSIC_INTENTS.get(name, "track"),
                     recommended=name == "PlayRecommendedIntent",
+                    **locale_args,
                 ),
                 6,
             )
         except ValueError as exc:
+            if german_music:
+                return say(
+                    response,
+                    "Ich konnte keine eindeutige Musik finden. "
+                    "Bitte nenne einen Titel, Künstler oder eine Playlist.",
+                )
+            if german_book:
+                if isinstance(exc, AudiobookNotFound):
+                    return say(response, "Ich konnte das Hörspiel nicht finden.")
+                if isinstance(exc, AudiobookAmbiguous):
+                    titles = list(
+                        dict.fromkeys(
+                            item.name
+                            for item in exc.candidates
+                            if getattr(item, "name", None)
+                        )
+                    )[:3]
+                    if titles and handler_input is not None:
+                        session = getattr(
+                            getattr(handler_input, "attributes_manager", None),
+                            "session_attributes",
+                            None,
+                        )
+                        if session is not None:
+                            session[AUDIOBOOK_CHOICES_KEY] = titles
+                        return ask_audiobook_choice(response, titles)
+                    return say(
+                        response,
+                        "Ich habe mehrere Hörspiele gefunden. "
+                        "Bitte nenne den genaueren Titel.",
+                    )
+                return say(response, "Ich konnte das Hörspiel nicht vorbereiten.")
             return say(response, str(exc))
         except TimeoutError:
+            if german_book or german_music:
+                return say(
+                    response,
+                    "Die Suche hat zu lange gedauert. Bitte versuche es noch einmal.",
+                )
             return say(
                 response,
                 "Music Assistant took too long to find that music. Please try again.",
             )
         except Exception:
             logger.exception("Music selection failed")
+            if german_music:
+                return say(response, "Ich konnte die Musik gerade nicht vorbereiten.")
+            if german_book:
+                return say(
+                    response,
+                    "Ich konnte das Hörspiel gerade nicht vorbereiten. "
+                    "Bitte versuche es noch einmal.",
+                )
             return say(
                 response, "I could not prepare that music right now. Please try again."
             )

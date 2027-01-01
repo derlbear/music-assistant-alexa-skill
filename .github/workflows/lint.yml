@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, feature/per-device-ma-user]
 
 jobs:
   lint:
@@ -38,3 +38,7 @@ jobs:
 
       - name: Run prek
         run: .venv/bin/prek run --all-files
+
+      - name: Show formatting diff
+        if: failure()
+        run: git diff --

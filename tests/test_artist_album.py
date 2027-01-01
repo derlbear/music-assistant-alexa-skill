@@ -17,6 +17,7 @@ class ArtistAlbumTests(unittest.IsolatedAsyncioTestCase):
             provider="ytmusic",
         )
         c = NS(
+            server_info=NS(schema_version=51),
             send_command=AsyncMock(),
             music=NS(
                 search=AsyncMock(return_value=NS(artists=[item], albums=[item])),

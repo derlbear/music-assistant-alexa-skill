@@ -12,6 +12,58 @@ _ma = None
 _alexa = None
 _version = 0
 _player_snapshots = {}
+_resume_handoffs = {}
+
+
+def begin_resume_handoff(player, ticket=None):
+    """Reserve a fresh push for the pending native Alexa resume response."""
+    with _lock:
+        previous = _resume_handoffs.pop(player, None)
+        if previous:
+            previous["event"].set()
+        snapshot = _player_snapshots.get(player) or {}
+        handoff = {
+            "event": threading.Event(),
+            "old_url": snapshot.get("streamUrl"),
+            "ticket": ticket,
+            "url": None,
+        }
+        _resume_handoffs[player] = handoff
+        return handoff
+
+
+def claim_resume_stream(player, url):
+    """Only claim a newly pushed stream of the exact waiting player."""
+    with _lock:
+        handoff = _resume_handoffs.get(player)
+        if not handoff or not url or url == handoff["old_url"] or handoff["url"]:
+            return False
+        if handoff["ticket"] is not None:
+            from skill import playback_requests
+
+            if not playback_requests.current(handoff["ticket"]):
+                return False
+        handoff["url"] = url
+        handoff["event"].set()
+        return True
+
+
+def cancel_resume_handoff(player, handoff):
+    """Release only this reservation, leaving a newer resume untouched."""
+    with _lock:
+        if _resume_handoffs.get(player) is handoff:
+            _resume_handoffs.pop(player, None)
+            handoff["event"].set()
+
+
+def wait_resume_stream(player, handoff, timeout):
+    """Return a claimed stream, or let subsequent pushes use normal speech."""
+    handoff["event"].wait(timeout)
+    with _lock:
+        if _resume_handoffs.get(player) is not handoff:
+            return None
+        _resume_handoffs.pop(player, None)
+        return handoff["url"]
 
 
 # Live-page (MA 2.11) state.
@@ -78,7 +130,18 @@ def pop_pending(player_id):
         return _pending.pop(player_id, [])
 
 
-def set_report(player_id, activity, offset_ms, stream_url, observed_at=None):
+def set_report(
+    player_id,
+    activity,
+    offset_ms,
+    stream_url,
+    observed_at=None,
+    track_offset_ms=None,
+    queue_item_id=None,
+    anchor_at=None,
+    resumed_at=None,
+    sample_key=None,
+):
     if not player_id or not math.isfinite(offset_ms) or offset_ms < 0:
         return
     with _live_lock:
@@ -87,6 +150,11 @@ def set_report(player_id, activity, offset_ms, stream_url, observed_at=None):
             "offsetMs": int(offset_ms),
             "observedAt": observed_at if observed_at is not None else time.time(),
             "streamUrl": stream_url,
+            "trackOffsetMs": track_offset_ms,
+            "queueItemId": queue_item_id,
+            "anchorAt": anchor_at,
+            "resumedAt": resumed_at,
+            "sampleKey": sample_key,
         }
 
 
