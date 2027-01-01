@@ -450,6 +450,10 @@ def select_audiobook(candidates, query, *, aliases=()):
                 item
                 for item in candidates
                 if audiobook_matches_author_and_title(item, query)
+                and (
+                    episode is None
+                    or audiobook_parts(getattr(item, "name", "") or "")[1] == episode
+                )
             ]
         )
     elif episode is not None:
@@ -683,6 +687,7 @@ async def find_music(client, query, kind):
 
 
 AUDIOBOOK_CHOICES_KEY = "pending_audiobook_choices"
+AUDIOBOOK_PENDING_ITEMS_KEY = "pending_audiobook_items"
 _AUDIOBOOK_CHOICE_WORDS = {
     "ein": 1,
     "eins": 1,
@@ -711,14 +716,18 @@ def audiobook_choice_index(query, count):
 def audiobook_choice(titles, query):
     """Resolve 'eins' or a title against the currently displayed choices."""
     index = audiobook_choice_index(query, len(titles))
-    if index is not None:
+    if index is not None and 1 <= index <= len(titles):
         return titles[index - 1]
     requested = normalized(query)
+    if not requested:
+        return None
+    exact = [title for title in titles if normalized(title) == requested]
+    if len(exact) == 1:
+        return exact[0]
     matches = [
         title
         for title in titles
-        if requested
-        and (requested in normalized(title) or normalized(title) in requested)
+        if requested in normalized(title) or normalized(title) in requested
     ]
     return matches[0] if len(matches) == 1 else None
 
@@ -734,8 +743,9 @@ def audiobook_choice_prompt(titles):
 
 def ask_audiobook_choice(response, titles):
     prompt = audiobook_choice_prompt(titles)
-    response.speak(prompt)
-    response.ask(prompt)
+    escaped = escape(prompt)
+    response.speak(escaped)
+    response.ask(escaped)
     return response.set_should_end_session(False).response
 
 
@@ -847,6 +857,41 @@ async def prepare_music(
             "radio": recommended or kind == "track",
             "recommended": recommended,
             "start_from_beginning": kind == "audiobook",
+            "first_chapter": first_chapter,
+        }
+
+
+async def prepare_audiobook_item(player_id, item, locale=None):
+    """Build a playback selection from an already resolved audiobook item."""
+    async with connection() as client:
+        queue = await active_queue(client, player_id)
+        if isinstance(item, dict):
+            name = item.get("name", "")
+            uri = item.get("uri", "")
+            authors = item.get("authors") or []
+            first_chapter = item.get("first_chapter") or "1"
+        else:
+            name = getattr(item, "name", "")
+            uri = getattr(item, "uri", "")
+            authors = getattr(item, "authors", None) or []
+            first_chapter = "1"
+        if isinstance(authors, str):
+            authors = [authors]
+        author_names = [
+            entry if isinstance(entry, str) else getattr(entry, "name", "")
+            for entry in authors
+        ]
+        author_objects = [type("A", (), {"name": n})() for n in author_names if n]
+        fake = type("Item", (), {"name": name, "authors": author_objects})()
+        announcement = announce("audiobook", fake, locale)
+        return {
+            "queue_id": queue.queue_id,
+            "media": uri,
+            "name": name,
+            "announcement": announcement,
+            "radio": False,
+            "recommended": False,
+            "start_from_beginning": True,
             "first_chapter": first_chapter,
         }
 
@@ -1784,22 +1829,47 @@ class VoiceMusicHandler(AbstractRequestHandler):
         with user_route(player, user_id):
             return self._dispatch(handler_input, response, player, name, query)
 
+    def _resolve_pending_audiobook_choice(self, handler_input, response, query):
+        session = getattr(
+            getattr(handler_input, "attributes_manager", None),
+            "session_attributes",
+            None,
+        )
+        pending = session.get(AUDIOBOOK_CHOICES_KEY) if session is not None else None
+        if pending is None:
+            return None, query, None
+        pending_items = (
+            session.get(AUDIOBOOK_PENDING_ITEMS_KEY) if session is not None else None
+        )
+        choice = audiobook_choice(pending, query) if query.strip() else None
+        if choice is None:
+            return ask_audiobook_choice(response, pending), query, None
+        try:
+            index = pending.index(choice)
+        except ValueError:
+            index = None
+        if session is not None:
+            session.pop(AUDIOBOOK_CHOICES_KEY, None)
+            session.pop(AUDIOBOOK_PENDING_ITEMS_KEY, None)
+        resolved_item = None
+        if (
+            index is not None
+            and pending_items is not None
+            and index < len(pending_items)
+        ):
+            resolved_item = pending_items[index]
+        else:
+            query = choice
+        return None, query, resolved_item
+
     def _dispatch(self, handler_input, response, player, name, query):
+        resolved_item = None
         if name == "PlayAudiobookIntent":
-            session = getattr(
-                getattr(handler_input, "attributes_manager", None),
-                "session_attributes",
-                None,
+            early, query, resolved_item = self._resolve_pending_audiobook_choice(
+                handler_input, response, query
             )
-            pending = (
-                session.get(AUDIOBOOK_CHOICES_KEY) if session is not None else None
-            )
-            if pending is not None:
-                choice = audiobook_choice(pending, query) if query.strip() else None
-                if choice is None:
-                    return ask_audiobook_choice(response, pending)
-                session.pop(AUDIOBOOK_CHOICES_KEY, None)
-                query = choice
+            if early is not None:
+                return early
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():
@@ -1826,7 +1896,13 @@ class VoiceMusicHandler(AbstractRequestHandler):
             return self._similar(response, player)
         locale = getattr(handler_input.request_envelope.request, "locale", None)
         return self._play_music(
-            response, player, name, query, locale=locale, handler_input=handler_input
+            response,
+            player,
+            name,
+            query,
+            locale=locale,
+            handler_input=handler_input,
+            resolved_item=resolved_item,
         )
 
     def _start_radio(self, response, player, name, query):
@@ -1939,43 +2015,86 @@ class VoiceMusicHandler(AbstractRequestHandler):
             lambda: play_similar(player),
         )
 
+    def _handle_ambiguous_audiobook(self, response, exc, handler_input):
+        candidates = [
+            item
+            for item in getattr(exc, "candidates", [])
+            if getattr(item, "name", None)
+        ]
+        seen = {}
+        labels = []
+        items = []
+        title_counts = {}
+        for c in candidates[:3]:
+            title_counts[c.name] = title_counts.get(c.name, 0) + 1
+        for item in candidates[:3]:
+            base = item.name
+            seen[base] = seen.get(base, 0) + 1
+            label = base if title_counts.get(base, 0) == 1 else f"{base} ({seen[base]})"
+            labels.append(label)
+            authors = getattr(item, "authors", None) or []
+            if isinstance(authors, str):
+                authors = [authors]
+            author_names = [
+                entry if isinstance(entry, str) else getattr(entry, "name", "")
+                for entry in authors
+            ]
+            items.append(
+                {
+                    "name": item.name,
+                    "uri": getattr(item, "uri", ""),
+                    "authors": author_names,
+                    "first_chapter": first_audiobook_chapter(item),
+                }
+            )
+        if not labels or handler_input is None:
+            return None
+        session = getattr(
+            getattr(handler_input, "attributes_manager", None),
+            "session_attributes",
+            None,
+        )
+        if session is not None:
+            session[AUDIOBOOK_CHOICES_KEY] = labels
+            session[AUDIOBOOK_PENDING_ITEMS_KEY] = items
+        return ask_audiobook_choice(response, labels)
+
     def _play_music(
-        self, response, player, name, query, locale=None, handler_input=None
+        self,
+        response,
+        player,
+        name,
+        query,
+        locale=None,
+        handler_input=None,
+        resolved_item=None,
     ):
         german_book = name == "PlayAudiobookIntent" and is_german(locale)
         locale_args = {"locale": locale} if german_book else {}
         try:
-            selection = run_now(
-                lambda: prepare_music(
-                    player,
-                    query,
-                    "favorites"
-                    if name == "PlayFavoritesIntent"
-                    else MUSIC_INTENTS.get(name, "track"),
-                    recommended=name == "PlayRecommendedIntent",
-                    **locale_args,
-                ),
-                6,
-            )
+            if resolved_item is not None:
+                selection = run_now(
+                    lambda: prepare_audiobook_item(player, resolved_item, locale),
+                    6,
+                )
+            else:
+                selection = run_now(
+                    lambda: prepare_music(
+                        player,
+                        query,
+                        "favorites"
+                        if name == "PlayFavoritesIntent"
+                        else MUSIC_INTENTS.get(name, "track"),
+                        recommended=name == "PlayRecommendedIntent",
+                        **locale_args,
+                    ),
+                    6,
+                )
         except (ValueError, TimeoutError) as exc:
             if german_book and isinstance(exc, AudiobookAmbiguous):
-                titles = list(
-                    dict.fromkeys(
-                        item.name
-                        for item in getattr(exc, "candidates", [])
-                        if getattr(item, "name", None)
-                    )
-                )[:3]
-                if titles and handler_input is not None:
-                    session = getattr(
-                        getattr(handler_input, "attributes_manager", None),
-                        "session_attributes",
-                        None,
-                    )
-                    if session is not None:
-                        session[AUDIOBOOK_CHOICES_KEY] = titles
-                    return ask_audiobook_choice(response, titles)
-                return _playback_error(response, german_book, exc)
+                result = self._handle_ambiguous_audiobook(response, exc, handler_input)
+                if result is not None:
+                    return result
             return _playback_error(response, german_book, exc)
         except Exception as exc:
             logger.exception("Music selection failed")
