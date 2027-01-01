@@ -65,6 +65,132 @@ def test_invocations_page_handles_missing_fields(client, logs):
     assert "not-json" in body
 
 
+def _add_numbered_logs(logs, count):
+    for i in range(1, count + 1):
+        logs.append(
+            {
+                "incoming": {
+                    "request": {"type": "IntentRequest", "intent": {"name": f"Req{i}"}}
+                },
+                "response": "{}",
+                "response_status": 200,
+                "ts": 1700000000 + i,
+            }
+        )
+
+
+def _page_rows(body):
+    return body.split("<tbody>", 1)[1].split("</tbody>", 1)[0].count("<tr>")
+
+
+def test_invocations_page_paginates_default_20_per_page(client, logs):
+    _add_numbered_logs(logs, 25)
+    body = client.get("/invocations", headers=AUTH).get_data(as_text=True)
+    assert _page_rows(body) == 20
+    assert "Invocation 25" in body
+    assert "Invocation 6" in body
+    assert "Invocation 5</span>" not in body
+    assert "25 invocations logged" in body
+    assert "href='?page=2'" in body
+    assert "aria-current='page'>1</span>" in body
+
+    page2 = client.get("/invocations?page=2", headers=AUTH).get_data(as_text=True)
+    assert _page_rows(page2) == 5
+    assert "Invocation 5" in page2
+    assert "Invocation 1" in page2
+    assert "Invocation 6</span>" not in page2
+    assert "href='?page=1'>Previous</a>" in page2
+    assert "aria-current='page'>2</span>" in page2
+
+
+def test_invocations_page_size_and_bounds(client, logs):
+    _add_numbered_logs(logs, 25)
+    ten = client.get("/invocations?per_page=10&page=3", headers=AUTH).get_data(
+        as_text=True
+    )
+    assert _page_rows(ten) == 5
+    assert "Invocation 5" in ten
+    assert "Invocation 1" in ten
+    assert "href='?page=2&per_page=10'" in ten
+
+    invalid_size = client.get("/invocations?per_page=9999", headers=AUTH).get_data(
+        as_text=True
+    )
+    assert _page_rows(invalid_size) == 20
+
+    non_numeric = client.get(
+        "/invocations?page=abc&per_page=abc", headers=AUTH
+    ).get_data(as_text=True)
+    assert _page_rows(non_numeric) == 20
+
+    clamped_high = client.get("/invocations?page=999", headers=AUTH).get_data(
+        as_text=True
+    )
+    assert _page_rows(clamped_high) == 5
+    assert "aria-current='page'>2</span>" in clamped_high
+
+    clamped_low = client.get("/invocations?page=-3", headers=AUTH).get_data(
+        as_text=True
+    )
+    assert "aria-current='page'>1</span>" in clamped_low
+
+
+def test_invocations_window_capped_to_last_100(client, logs, monkeypatch):
+    from app import app
+
+    assert app.config["INTENT_LOGS_MAXLEN"] == 500
+    _add_numbered_logs(logs, 120)
+    body = client.get("/invocations?per_page=50&page=2", headers=AUTH).get_data(
+        as_text=True
+    )
+    assert "100 of 120 invocations shown" in body
+    # Last 100 logs are Req21..Req120; page 2 of 50/page holds Req70..Req21.
+    table = body.split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+    assert table.count("<tr>") == 50
+    assert "Req70" in table
+    assert "Req21" in table
+    assert "Req20" not in table
+
+    # A smaller configured retention bounds the rendered window as well.
+    monkeypatch.setitem(app.config, "INTENT_LOGS_MAXLEN", 60)
+    capped = client.get("/invocations?per_page=50", headers=AUTH).get_data(as_text=True)
+    assert "60 of 120 invocations shown" in capped
+    capped_table = capped.split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+    assert "Req120" in capped_table
+    assert "Req71" in capped_table
+    assert "Req70" not in capped_table
+
+
+def test_invocations_window_does_not_shrink_diagnostic_retention(client, logs):
+    from app import app
+
+    assert app.config["INTENT_LOGS_MAXLEN"] == 500
+    logs.append(
+        {
+            "incoming": {
+                "request": {"type": "AudioPlayer.PlaybackStarted"},
+                "context": {"System": {"device": {"deviceId": "device-123456"}}},
+            },
+            "ts": 1700000000,
+            "response_status": 200,
+        }
+    )
+    _add_numbered_logs(logs, 120)
+
+    body = client.get("/invocations?per_page=50", headers=AUTH).get_data(as_text=True)
+    assert "100 of 121 invocations shown" in body
+    assert "PlaybackStarted" not in body
+
+    fragment = client.get("/status/invocations", headers=AUTH).json[
+        "echo_playback_html"
+    ]
+    assert "Playback confirmed" in fragment
+    assert "123456" in fragment
+    assert "device-123456" in client.get("/devices", headers=AUTH).get_data(
+        as_text=True
+    )
+
+
 def test_status_invocations_count_endpoint(client, logs):
     """Verify status invocations count endpoint."""
     from endpoints import status

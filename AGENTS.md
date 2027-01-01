@@ -10,17 +10,29 @@
 
 ## Releasing (skill + image + add-on chain)
 
-1. Cuts go through release-drafter: the draft auto-bumps to `vX.Y.(Z+1)`;
-   retarget and publish with:
-   `gh release edit <draft> --tag vX.Y.Z --title 'Music Assistant Alexa Skill X.Y.Z' --target main`
-   then `gh release edit <draft> --draft=false`.
+1. Cuts go through release-drafter, but versions use CalVer `YYYY.MM.N`
+   (`MM` = calendar month, `N` = sequential release number within that month,
+   e.g. `v2026.12.6`). Set the target tag explicitly from the current year and
+   month: within the same month bump `N` from the latest tag (`v2026.12.5` ->
+   `v2026.12.6`), and on a month change roll `YYYY.MM` forward and reset `N` to
+   `1` (e.g. `v2027.01.1`) — do not rely on release-drafter's version
+   resolution.
+   Release tag format is `vYYYY.MM.N` and the release name/title is the
+   version without the `v` prefix (e.g. `2026.12.6`); publish as latest.
+   Retarget and publish the draft with:
+   `gh release edit <draft-tag> --tag vYYYY.MM.N --title 'YYYY.MM.N' --target main --draft=false --latest`
+   Also update the `**Full Changelog**` compare link in the body to end with
+   the final tag. Use `--repo` with
+   `timlaing/music-assistant-alexa-skill` when the local `gh` default resolves
+   to a fork/upstream.
 2. Publishing the release triggers `docker-ghcr.yml` (`release: published`):
-   image `ghcr.io/timlaing/music-assistant-skill:vX.Y.Z` (plus `X.Y.Z` and
-   `latest`) is built multi-arch and cosign-signed keyless. Pushes to `main`
-   publish only `edge`/`sha-<short>` and never move release tags.
-   - Repair/backfill a tag: `gh workflow run docker-ghcr.yml -f image_tag=vX.Y.Z`.
-   - Publishing a release does NOT fire a tag-push build (the release creates
-     the tag); the release trigger is what makes the image tag reliable.
+   image `ghcr.io/timlaing/music-assistant-skill:vYYYY.MM.N` (plus `YYYY.MM.N`
+   and `latest`) is built multi-arch and cosign-signed keyless. Pushes to
+   `main` publish only `edge`/`sha-<short>` and never move release tags.
+   - Repair/backfill a tag: `gh workflow run docker-ghcr.yml -f image_tag=vYYYY.MM.N`.
+   - Publishing a release can also fire a tag `push` build if the tag was
+     created on publish; watch the `release`-triggered run and cancel any
+     duplicate run.
 3. After a release that should reach the add-on, bump the image reference in
    the `music-assistant-alexa-api` repo: `music-assistant-alexa-api/build.yaml`
    (`build_from`, both arches) and the Dockerfile `ARG BUILD_FROM=` default,
@@ -38,9 +50,7 @@
   pre-commit hook).
 - `prek run --all-files` runs everything (hygiene hooks, ruff, prettier,
   the sensitive-data check); `prek install` wires the suite up as a git
-  hook. The repo-local `.githooks/pre-commit` (via
-  `git config core.hooksPath .githooks`) remains for the version bump and
-  sensitive-data check without the pre-commit framework.
+  hook.
 - CI also builds the image on PRs (`pull_request` path — build, no push, so
   the GHCR token is never exposed to PR code).
 

@@ -1,6 +1,7 @@
 """Locked, independent snapshots for MA streams and Alexa playback metadata."""
 
 import math
+import re
 import threading
 import time
 from copy import deepcopy
@@ -13,6 +14,39 @@ _alexa = None
 _version = 0
 _player_snapshots = {}
 _resume_handoffs = {}
+_device_players = {}
+
+_STREAM_EXTENSIONS = ("mp3", "flac", "wav", "aac", "pcm", "ogg")
+_EXT_RE = re.compile(r"\.(?:{})$".format("|".join(_STREAM_EXTENSIONS)), re.IGNORECASE)
+
+
+def extract_player_key(stream_url):
+    """Extract the MA player name from the final stream URL path segment."""
+    if not stream_url or not isinstance(stream_url, str):
+        return None
+    try:
+        parts = [part for part in urlsplit(stream_url).path.split("/") if part]
+        if not parts:
+            return None
+        candidate = unquote(parts[-1]).strip()
+        if not _EXT_RE.search(candidate):
+            return None
+        return _EXT_RE.sub("", candidate).strip() or None
+    except (TypeError, ValueError):
+        return None
+
+
+def bind_device_player(device_id, player_key):
+    """Remember which MA player a device last began playing (issue #189)."""
+    if not device_id or not player_key:
+        return
+    with _lock:
+        _device_players[device_id] = player_key
+
+
+def get_device_player(device_id):
+    with _lock:
+        return _device_players.get(device_id) if device_id else None
 
 
 def begin_resume_handoff(player, ticket=None):
@@ -188,6 +222,20 @@ def set_ma(payload):
     with _lock:
         _version += 1
         player = payload.get("playerId") or player_from_stream(payload.get("streamUrl"))
+        if not payload.get("playerId") and player and player not in _player_snapshots:
+            # A metadata-only push from the alexa_devices provider can omit
+            # playerId while its stream filename carries the Echo serial instead
+            # of the MA player id. Match the existing snapshot by stream path so
+            # the richer track metadata updates the same player slot.
+            key = stream_key(payload.get("streamUrl"))
+            if key:
+                for known, snapshot in _player_snapshots.items():
+                    if (
+                        snapshot.get("playerId") == known
+                        and stream_key(snapshot.get("streamUrl")) == key
+                    ):
+                        player = known
+                        break
 
         # Get the previous snapshot for this player (if any) to preserve streamFirstSeen
         old_snapshot = _player_snapshots.get(player) if player else None
@@ -265,7 +313,7 @@ def player_from_stream(url):
     if not queue_stream and not source_stream:
         return None
     filename, separator, extension = parts[-1].rpartition(".")
-    if not separator or extension not in ("mp3", "flac", "wav", "aac", "pcm", "ogg"):
+    if not separator or extension.lower() not in _STREAM_EXTENSIONS:
         return None
     return unquote(filename) or None
 

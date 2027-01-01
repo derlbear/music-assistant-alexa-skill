@@ -16,14 +16,19 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 def isolated_state(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_SETTINGS_PATH", str(tmp_path / "app-settings.json"))
     import shared_store
-    from skill import data, ma_control, playback_requests
+    from skill import apl, data, ma_control, playback_requests
 
+    monkeypatch.setattr(apl, "_device_tokens", {})
+    monkeypatch.setattr(apl, "_reassert_times", {})
     monkeypatch.setattr(shared_store, "_player_snapshots", {})
+    monkeypatch.setattr(shared_store, "_device_players", {})
+    monkeypatch.setattr(data, "_device_meta_sig", {})
     for name in ("_live_pages", "_pending", "_rendered_stream", "_reports"):
         monkeypatch.setattr(shared_store, name, {})
     monkeypatch.setattr(playback_requests, "_generations", {})
     monkeypatch.setattr(playback_requests, "_write_locks", {})
     monkeypatch.setattr(ma_control, "_recent_ma_triggered", {})
+    monkeypatch.setattr(ma_control, "_timing_cache", {})
     playback_requests._ticket.set(None)
     monkeypatch.setattr(shared_store, "_ma", None)
     monkeypatch.setattr(shared_store, "_alexa", None)
@@ -58,8 +63,12 @@ def isolated_state(monkeypatch, tmp_path):
 
     app.extensions.pop("skill_deployment", None)
     data._request_info.set(None)
+    data._request_payload.set(None)
+    data._request_player_key.set(None)
     yield
     data._request_info.set(None)
+    data._request_payload.set(None)
+    data._request_player_key.set(None)
 
 
 @pytest.fixture

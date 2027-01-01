@@ -68,6 +68,56 @@ def test_replace_ip_in_url_delegates_to_rewrite():
     )
 
 
+def test_play_rewrites_flac_and_quotes_after_replace_ip_in_url(monkeypatch):
+    monkeypatch.setenv("MA_HOSTNAME", "https://streams.example.com/music")
+    monkeypatch.setenv("SKIP_URL_VALIDATION", "true")
+    response = util.play(
+        "http://192.168.1.5:8095/flow/Bob's Room/t1/Bob's Room.flac?token=1",
+        0,
+        None,
+        _builder(),
+    )
+    expected = (
+        "https://streams.example.com/music/flow/Bob%27s%20Room/t1/Bob%27s%20Room.mp3"
+        "?token=1"
+    )
+    stream = _as_dict(response)["directives"][0]["audio_item"]["stream"]
+    assert stream["url"] == expected
+    assert stream["token"] == expected
+
+
+def test_play_later_rewrites_flac_and_quotes(monkeypatch):
+    monkeypatch.setenv("MA_HOSTNAME", "https://streams.example.com/music")
+    response = util.play_later(
+        "http://192.168.1.5:8095/flow/Bob's Room/t2/Bob's Room.FLAC",
+        _builder(),
+        expected_previous_token="https://streams.example.com/music/current.mp3",
+    )
+    stream = _as_dict(response)["directives"][0]["audio_item"]["stream"]
+    assert stream["url"] == (
+        "https://streams.example.com/music/flow/Bob%27s%20Room/t2/Bob%27s%20Room.mp3"
+    )
+
+
+def test_normalize_artwork_url_quotes_unsafe_characters(monkeypatch):
+    monkeypatch.delenv("MA_HOSTNAME", raising=False)
+    assert (
+        util._normalize_artwork_url("https://cdn.example.com/Bob's cover.jpg")
+        == "https://cdn.example.com/Bob%27s%20cover.jpg"
+    )
+
+
+def test_playback_identity_canonicalizes_encoded_query():
+    assert util._playback_identity(
+        "https://streams.example.com/music/song.mp3?token=a%2Cb"
+    ) == util._playback_identity("https://streams.example.com/music/song.mp3?token=a,b")
+    assert util._playback_identity(
+        "https://streams.example.com/music/song.mp3?token=a%2Cb"
+    ) != util._playback_identity(
+        "https://streams.example.com/music/song.mp3?token=a%2Cd"
+    )
+
+
 def test_audio_data_returns_snapshot_and_swallows_errors(monkeypatch):
     import shared_store
 
@@ -212,8 +262,24 @@ def test_play_with_apl_adds_document_and_speaks(monkeypatch):
         _builder(),
         supports_apl=True,
     )
-    assert _directive_types(response) == ["Alexa.Presentation.APL.RenderDocument"]
+    assert _directive_types(response) == [
+        "Alexa.Presentation.APL.RenderDocument",
+        "AudioPlayer.Play",
+    ]
+    # Unset, not True (ends the APL UserEvent session) and not False (opens mic).
+    assert response.should_end_session is None
+    assert "shouldEndSession" not in _as_dict(response)
     assert "Playing Song" in response.output_speech.ssml
+
+
+def test_play_with_apl_without_rendered_document_ends_session(monkeypatch):
+    monkeypatch.setenv("ENABLE_APL", "true")
+    # add_apl is a no-op without metadata: no RenderDocument means normal
+    # AudioPlayer session handling applies.
+    monkeypatch.setattr(util, "add_apl", lambda *a, **kw: None)
+    response = util.play("https://x/song.mp3", 0, None, _builder(), supports_apl=True)
+    assert _directive_types(response) == ["AudioPlayer.Play"]
+    assert response.should_end_session is True
 
 
 def test_play_metadata_push_failure_is_non_fatal(monkeypatch):
@@ -248,13 +314,17 @@ def test_pause_without_apl_falls_back_to_stop(monkeypatch):
     assert "Pausing" in response.output_speech.ssml
 
 
-def test_pause_with_apl_sends_media_command(monkeypatch):
+def test_pause_with_apl_stops_audioplayer_and_freezes_screen(monkeypatch):
     monkeypatch.setenv("ENABLE_APL", "true")
     response = util.pause(None, _builder(), supports_apl=True, session_new=False)
-    directive = _as_dict(response)["directives"][0]
-    assert directive["object_type"] == "Alexa.Presentation.APL.ExecuteCommands"
-    assert directive["commands"][0]["command"] == "pause"
+    types = _directive_types(response)
+    assert types == ["AudioPlayer.Stop", "Alexa.Presentation.APL.ExecuteCommands"]
+    directive = _as_dict(response)["directives"][1]
     assert directive["token"] == "playbackToken"
+    assert any(
+        c.get("componentId") == "AudioPlayerRoot" and c.get("property") == "paused"
+        for c in directive["commands"]
+    )
     assert response.should_end_session is False
 
 
@@ -269,7 +339,11 @@ def test_pause_with_apl_session_new_renders_document(monkeypatch):
         }
     )
     response = util.pause(None, _builder(), supports_apl=True, session_new=True)
-    assert _directive_types(response) == ["Alexa.Presentation.APL.RenderDocument"]
+    assert _directive_types(response) == [
+        "Alexa.Presentation.APL.RenderDocument",
+        "AudioPlayer.Stop",
+        "Alexa.Presentation.APL.ExecuteCommands",
+    ]
     assert response.should_end_session is False
 
 
@@ -291,8 +365,7 @@ def test_pause_apl_command_failure_falls_back_to_stop(monkeypatch):
     def boom(*a, **kw):
         raise RuntimeError("directive down")
 
-    # ControlMediaCommand construction blows up -> StopDirective fallback.
-    monkeypatch.setattr(util, "ControlMediaCommand", boom)
+    monkeypatch.setattr(util, "add_apl_commands", boom)
     response = util.pause(None, _builder(), supports_apl=True, session_new=False)
     assert _directive_types(response) == ["AudioPlayer.Stop"]
     assert response.should_end_session is True
@@ -330,8 +403,6 @@ def test_update_apl_metadata_builds_setvalue_commands(monkeypatch):
         "Audio_PrimaryText",
         "Audio_SecondaryText",
         "AudioPlayerRoot",
-        "Audio_CoverArt",
-        "AlexaBackground",
     }
     assert all(command["type"] == "SetValue" for command in commands)
 
@@ -359,9 +430,7 @@ def test_update_apl_metadata_sets_artwork(monkeypatch):
     commands = builder.response.directives[0].commands
     assert _apl_image_values(commands) == {
         ("AudioPlayerRoot", "coverImageSource"): "https://x/cover.jpg",
-        ("Audio_CoverArt", "imageSource"): "https://x/cover.jpg",
         ("AudioPlayerRoot", "backgroundImageSource"): "https://x/bg.jpg",
-        ("AlexaBackground", "backgroundImageSource"): "https://x/bg.jpg",
     }
 
 
@@ -376,9 +445,7 @@ def test_update_apl_metadata_clears_absent_artwork(monkeypatch):
     commands = builder.response.directives[0].commands
     assert _apl_image_values(commands) == {
         ("AudioPlayerRoot", "coverImageSource"): "",
-        ("Audio_CoverArt", "imageSource"): "",
         ("AudioPlayerRoot", "backgroundImageSource"): "",
-        ("AlexaBackground", "backgroundImageSource"): "",
     }
     assert {
         "type": "SetValue",
