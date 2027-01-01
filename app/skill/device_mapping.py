@@ -82,7 +82,9 @@ def set_player_for_device(device_id, player_id, user_id=_KEEP_USER):
             if user_id is _KEEP_USER:
                 user_id = route_from_mapping(mapping, device_id)[1]
             mapping[device_id] = (
-                {"player_id": player_id, "user_id": user_id} if user_id else player_id
+                {"player_id": player_id, "user_id": user_id}
+                if user_id
+                else player_id
             )
         else:
             mapping.pop(device_id, None)
