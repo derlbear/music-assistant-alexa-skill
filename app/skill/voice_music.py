@@ -2173,6 +2173,7 @@ class VoiceMusicHandler(AbstractRequestHandler):
         )
         if session is not None:
             session[AUDIOBOOK_CHOICES_KEY] = titles
+            session.pop(AUDIOBOOK_PENDING_ITEMS_KEY, None)
         return ask_audiobook_choice(response, titles)
 
     def _start_radio(self, response, player, name, query):
