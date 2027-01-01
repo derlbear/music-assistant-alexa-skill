@@ -388,6 +388,10 @@ class AudiobookNotFound(ValueError):
 class AudiobookAmbiguous(ValueError):
     """More than one available audiobook matched equally well."""
 
+    def __init__(self, message, candidates=()):
+        super().__init__(message)
+        self.candidates = list(candidates)
+
 
 def _qualifier_tiers(eligible, series, episode, title, qualifier):
     tiers = [
@@ -458,7 +462,8 @@ def select_audiobook(candidates, query, *, aliases=()):
             return next(iter(matches.values()))
         if len(matches) > 1:
             raise AudiobookAmbiguous(
-                "I found more than one audiobook for that title. Please be more specific."
+                "I found more than one audiobook for that title. Please be more specific.",
+                candidates=list(matches.values()),
             )
     raise AudiobookNotFound("I could not find that audiobook.")
 
@@ -675,6 +680,63 @@ async def find_music(client, query, kind):
     raise ValueError(
         "I could not find that " + kind + (" by that artist." if artist else ".")
     )
+
+
+AUDIOBOOK_CHOICES_KEY = "pending_audiobook_choices"
+_AUDIOBOOK_CHOICE_WORDS = {
+    "ein": 1,
+    "eins": 1,
+    "erste": 1,
+    "erstes": 1,
+    "ersten": 1,
+    "zwei": 2,
+    "zweite": 2,
+    "zweiten": 2,
+    "drei": 3,
+    "dritte": 3,
+    "dritten": 3,
+}
+
+
+def audiobook_choice_index(query, count):
+    """Resolve a spoken ordinal/cardinal choice within the displayed list."""
+    key = normalized(query).removeprefix("nummer")
+    if key.isdigit():
+        index = int(key)
+    else:
+        index = _AUDIOBOOK_CHOICE_WORDS.get(key)
+    return index if index is not None and 1 <= index <= count else None
+
+
+def audiobook_choice(titles, query):
+    """Resolve 'eins' or a title against the currently displayed choices."""
+    index = audiobook_choice_index(query, len(titles))
+    if index is not None:
+        return titles[index - 1]
+    requested = normalized(query)
+    matches = [
+        title
+        for title in titles
+        if requested
+        and (requested in normalized(title) or normalized(title) in requested)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def audiobook_choice_prompt(titles):
+    shown = titles[:3]
+    return (
+        "Ich habe mehrere Hörspiele gefunden: "
+        + ", ".join(shown)
+        + ". Welches Hörspiel möchtest du hören?"
+    )
+
+
+def ask_audiobook_choice(response, titles):
+    prompt = audiobook_choice_prompt(titles)
+    response.speak(prompt)
+    response.ask(prompt)
+    return response.set_should_end_session(False).response
 
 
 async def active_queue(client, player_id):
@@ -1723,6 +1785,21 @@ class VoiceMusicHandler(AbstractRequestHandler):
             return self._dispatch(handler_input, response, player, name, query)
 
     def _dispatch(self, handler_input, response, player, name, query):
+        if name == "PlayAudiobookIntent":
+            session = getattr(
+                getattr(handler_input, "attributes_manager", None),
+                "session_attributes",
+                None,
+            )
+            pending = (
+                session.get(AUDIOBOOK_CHOICES_KEY) if session is not None else None
+            )
+            if pending is not None:
+                choice = audiobook_choice(pending, query) if query.strip() else None
+                if choice is None:
+                    return ask_audiobook_choice(response, pending)
+                session.pop(AUDIOBOOK_CHOICES_KEY, None)
+                query = choice
         if name in RADIO_INTENTS:
             return self._start_radio(response, player, name, query)
         if (name in MUSIC_INTENTS or name == "PlayNextIntent") and not query.strip():
@@ -1748,7 +1825,9 @@ class VoiceMusicHandler(AbstractRequestHandler):
         if name == "PlaySimilarIntent":
             return self._similar(response, player)
         locale = getattr(handler_input.request_envelope.request, "locale", None)
-        return self._play_music(response, player, name, query, locale=locale)
+        return self._play_music(
+            response, player, name, query, locale=locale, handler_input=handler_input
+        )
 
     def _start_radio(self, response, player, name, query):
         try:
@@ -1860,7 +1939,9 @@ class VoiceMusicHandler(AbstractRequestHandler):
             lambda: play_similar(player),
         )
 
-    def _play_music(self, response, player, name, query, locale=None):
+    def _play_music(
+        self, response, player, name, query, locale=None, handler_input=None
+    ):
         german_book = name == "PlayAudiobookIntent" and is_german(locale)
         locale_args = {"locale": locale} if german_book else {}
         try:
@@ -1877,6 +1958,24 @@ class VoiceMusicHandler(AbstractRequestHandler):
                 6,
             )
         except (ValueError, TimeoutError) as exc:
+            if german_book and isinstance(exc, AudiobookAmbiguous):
+                titles = list(
+                    dict.fromkeys(
+                        item.name
+                        for item in getattr(exc, "candidates", [])
+                        if getattr(item, "name", None)
+                    )
+                )[:3]
+                if titles and handler_input is not None:
+                    session = getattr(
+                        getattr(handler_input, "attributes_manager", None),
+                        "session_attributes",
+                        None,
+                    )
+                    if session is not None:
+                        session[AUDIOBOOK_CHOICES_KEY] = titles
+                    return ask_audiobook_choice(response, titles)
+                return _playback_error(response, german_book, exc)
             return _playback_error(response, german_book, exc)
         except Exception as exc:
             logger.exception("Music selection failed")
