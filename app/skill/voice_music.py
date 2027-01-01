@@ -129,7 +129,6 @@ _SERIES_CONJUNCTION = re.compile(r"\b(?:und|and)\b|&", re.I)
 
 _GERMAN_EPISODE_LABEL = re.compile(r"\b(?:folge|teil)\b", re.I)
 _GERMAN_WORD = re.compile(r"[a-zäöüß]+", re.I)
-_NON_GERMAN_WORD = re.compile(r"[^a-zäöüß\s-]", re.I)
 _GERMAN_UNITS = {
     "null": 0,
     "ein": 1,
@@ -725,7 +724,7 @@ def audiobook_choice_query(query):
     # Longest suffix first so "hundert eins" becomes 101, not "hundert 1".
     for start in range(max(0, len(words) - 10), len(words)):
         tail = query[words[start].start() :]
-        if _NON_GERMAN_WORD.search(tail):
+        if _NON_GERMAN_NUMBER_CHAR.search(tail):
             continue
         prefix = query[: words[start].start()].rstrip()
         if prefix.casefold().endswith("nummer"):
