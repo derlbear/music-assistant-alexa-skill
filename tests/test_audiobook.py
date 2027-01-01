@@ -859,6 +859,20 @@ async def test_prepare_audiobook_item_announces_and_preserves_chapter(monkeypatc
     assert selection["start_from_beginning"] is True
 
 
+def test_audiobook_choice_accepts_german_article_ordinals():
+    titles = ["Asterix (1)", "Asterix (2)", "Asterix (3)"]
+    assert v.audiobook_choice(titles, "die erste") == titles[0]
+    assert v.audiobook_choice(titles, "das zweite") == titles[1]
+    assert v.audiobook_choice(titles, "die nummer drei") == titles[2]
+
+
+def test_audiobook_choice_accepts_spoken_label_suffix():
+    titles = ["Asterix (1)", "Asterix (2)", "Asterix (3)"]
+    assert v.audiobook_choice(titles, "Asterix eins") == titles[0]
+    assert v.audiobook_choice(titles, "Asterix Nummer zwei") == titles[1]
+    assert v.audiobook_choice(titles, "Asterix drei") == titles[2]
+
+
 def test_audiobook_choice_accepts_spoken_number_and_title():
     titles = ["Asterix und Obelix 1", "Asterix und Obelix 2", "Bei den Affen"]
     assert v.audiobook_choice(titles, "eins") == titles[0]

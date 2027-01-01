@@ -705,7 +705,12 @@ _AUDIOBOOK_CHOICE_WORDS = {
 
 def audiobook_choice_index(query, count):
     """Resolve a spoken ordinal/cardinal choice within the displayed list."""
-    key = normalized(query).removeprefix("nummer")
+    key = normalized(query)
+    for article in ("der", "die", "das"):
+        if key.startswith(article):
+            key = key[len(article) :]
+            break
+    key = key.removeprefix("nummer")
     if key.isdigit():
         index = int(key)
     else:
@@ -713,12 +718,28 @@ def audiobook_choice_index(query, count):
     return index if index is not None and 1 <= index <= count else None
 
 
+def audiobook_choice_query(query):
+    """Turn a trailing spoken number into a label's numeric suffix."""
+    words = list(re.finditer(r"[a-zäöüß]+", query, re.I))
+    for start in range(len(words) - 1, max(-1, len(words) - 11), -1):
+        tail = query[words[start].start() :]
+        if re.search(r"[^a-zäöüß\s-]", tail, re.I):
+            break
+        prefix = re.sub(r"\s+nummer$", "", query[: words[start].start()], flags=re.I)
+        if not prefix.strip():
+            break
+        value = german_cardinal(tail)
+        if value is not None:
+            return f"{prefix.strip()} {value}"
+    return query
+
+
 def audiobook_choice(titles, query):
     """Resolve 'eins' or a title against the currently displayed choices."""
     index = audiobook_choice_index(query, len(titles))
     if index is not None and 1 <= index <= len(titles):
         return titles[index - 1]
-    requested = normalized(query)
+    requested = normalized(audiobook_choice_query(query))
     if not requested:
         return None
     exact = [title for title in titles if normalized(title) == requested]
