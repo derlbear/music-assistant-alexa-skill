@@ -732,6 +732,133 @@ def test_ambiguous_audiobook_reads_three_choices_and_keeps_session_open():
     hi.response_builder.set_should_end_session.assert_called_once_with(False)
 
 
+def test_ambiguous_audiobook_duplicate_titles_get_distinct_labels():
+    hi = handler_input("PlayAudiobookIntent", "Asterix")
+    hi.request_envelope.request.locale = "de-DE"
+    hi.attributes_manager = NS(session_attributes={})
+    choices = [
+        book("Asterix", uri="deezer://audiobook/1"),
+        book("Asterix", uri="deezer://audiobook/2"),
+    ]
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(
+            v,
+            "prepare_music",
+            AsyncMock(side_effect=v.AudiobookAmbiguous("multiple", choices)),
+        ),
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    assert hi.attributes_manager.session_attributes[v.AUDIOBOOK_CHOICES_KEY] == [
+        "Asterix (1)",
+        "Asterix (2)",
+    ]
+    items = hi.attributes_manager.session_attributes[v.AUDIOBOOK_PENDING_ITEMS_KEY]
+    assert [item["uri"] for item in items] == [c.uri for c in choices]
+
+
+def test_audiobook_choice_resolves_stored_item_directly():
+    hi = handler_input("PlayAudiobookIntent", "Nummer zwei")
+    hi.request_envelope.request.locale = "de-DE"
+    hi.attributes_manager = NS(
+        session_attributes={
+            v.AUDIOBOOK_CHOICES_KEY: ["Asterix (1)", "Asterix (2)"],
+            v.AUDIOBOOK_PENDING_ITEMS_KEY: [
+                {"name": "Asterix", "uri": "deezer://audiobook/1", "authors": ["A"]},
+                {"name": "Asterix", "uri": "deezer://audiobook/2", "authors": ["B"]},
+            ],
+        }
+    )
+    selection = {
+        "announcement": "Ich spiele Asterix von B.",
+        "media": "deezer://audiobook/2",
+        "queue_id": "echo",
+        "radio": False,
+    }
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(v.threading, "Thread"),
+        patch.object(
+            v, "prepare_audiobook_item", AsyncMock(return_value=selection)
+        ) as prepare_item,
+        patch.object(v, "prepare_music", AsyncMock()) as prepare_music,
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    prepare_item.assert_awaited_once_with(
+        "echo",
+        {"name": "Asterix", "uri": "deezer://audiobook/2", "authors": ["B"]},
+        "de-DE",
+    )
+    prepare_music.assert_not_awaited()
+    assert hi.response_builder.speak.call_args.args[0] == selection["announcement"]
+
+
+def test_audiobook_choice_invalid_reprompts():
+    hi = handler_input("PlayAudiobookIntent", "Unbekannt")
+    hi.request_envelope.request.locale = "de-DE"
+    hi.attributes_manager = NS(
+        session_attributes={v.AUDIOBOOK_CHOICES_KEY: ["Asterix (1)", "Asterix (2)"]}
+    )
+    with patch.object(v.device_mapping, "get_route", return_value=("echo", "child")):
+        v.VoiceMusicHandler().handle(hi)
+    assert hi.response_builder.speak.call_args.args[0] == (
+        "Ich habe mehrere Hörspiele gefunden: Asterix (1), Asterix (2). "
+        "Welches Hörspiel möchtest du hören?"
+    )
+    assert v.AUDIOBOOK_CHOICES_KEY in hi.attributes_manager.session_attributes
+
+
+def test_audiobook_choice_falls_back_to_query_without_stored_items():
+    hi = handler_input("PlayAudiobookIntent", "Asterix")
+    hi.request_envelope.request.locale = "de-DE"
+    hi.attributes_manager = NS(
+        session_attributes={v.AUDIOBOOK_CHOICES_KEY: ["Asterix"]}
+    )
+    with (
+        patch.object(v.device_mapping, "get_route", return_value=("echo", "child")),
+        patch.object(v.threading, "Thread"),
+        patch.object(
+            v,
+            "prepare_music",
+            AsyncMock(
+                return_value={
+                    "announcement": "Ich spiele Asterix.",
+                    "media": "deezer://audiobook/1",
+                    "queue_id": "echo",
+                    "radio": False,
+                }
+            ),
+        ) as prepare_music,
+    ):
+        v.VoiceMusicHandler().handle(hi)
+    assert prepare_music.await_args.args[1] == "Asterix"
+
+
+@run_async
+async def test_prepare_audiobook_item_announces_and_preserves_chapter(monkeypatch):
+    client = client_with_books()
+
+    @asynccontextmanager
+    async def connection():
+        yield client
+
+    monkeypatch.setattr(v, "connection", connection)
+    selection = await v.prepare_audiobook_item(
+        "echo",
+        {
+            "name": "Asterix",
+            "uri": "deezer://audiobook/1",
+            "authors": ["René Goscinny"],
+            "first_chapter": "3",
+        },
+        "de-DE",
+    )
+    assert selection["media"] == "deezer://audiobook/1"
+    assert selection["announcement"] == "Ich spiele Asterix von René Goscinny."
+    assert selection["first_chapter"] == "3"
+    assert selection["start_from_beginning"] is True
+
+
 def test_audiobook_choice_accepts_spoken_number_and_title():
     titles = ["Asterix und Obelix 1", "Asterix und Obelix 2", "Bei den Affen"]
     assert v.audiobook_choice(titles, "eins") == titles[0]
