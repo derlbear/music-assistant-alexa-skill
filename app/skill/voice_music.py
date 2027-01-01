@@ -725,7 +725,9 @@ def audiobook_choice_query(query):
         tail = query[words[start].start() :]
         if re.search(r"[^a-zäöüß\s-]", tail, re.I):
             break
-        prefix = re.sub(r"\s+nummer$", "", query[: words[start].start()], flags=re.I)
+        prefix = re.sub(
+            r"\s+nummer$", "", query[: words[start].start()].rstrip(), flags=re.I
+        )
         if not prefix.strip():
             break
         value = german_cardinal(tail)
